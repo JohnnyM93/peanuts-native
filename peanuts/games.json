@@ -88,7 +88,8 @@
     "01001BB01E8E2000",
     "01004BC0166CC000",
     "0100ACD0163D0000",
-    "010057D006492000"
+    "010057D006492000",
+    "0100D9F01D474000"
   ],
   "games": [
     {
@@ -1328,6 +1329,25 @@
       "contributors": [],
       "profile": "dm/games/010099A00BC1E000/game.tsv",
       "note": "dm/games/010099A00BC1E000/README.md"
+    },
+    {
+      "title_id": "0100D9F01D474000",
+      "name": "Rhythm Heaven Groove",
+      "profile_name": "Rhythm Heaven Groove",
+      "builds": [
+        {
+          "version": "v0",
+          "number": 0,
+          "display": "1.0.0"
+        }
+      ],
+      "readme_update": "1.0.0",
+      "package": "v0",
+      "companion": false,
+      "since": "0.1.10",
+      "contributors": [],
+      "profile": "dm/games/0100D9F01D474000/game.tsv",
+      "note": "dm/games/0100D9F01D474000/README.md"
     },
     {
       "title_id": "01008C0016544000",

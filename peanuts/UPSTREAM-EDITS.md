@@ -3335,3 +3335,20 @@ view (Settings › Developer) shows the testers' toasts and the in-game menu's t
 | `android/app/src/main/java/dev/nxnative/android/MainActivity.java` | 1 | the ignored adb command's toast with Developer view only | `// PEANUTS:` |
 | `android/app/src/main/java/dev/nxnative/android/SidePanel.java` | 4 | the two "DM_CTL is off" notes, the cap line and the frame generation state (`DevView.panel`, `DevView.frameGen`) | `// PEANUTS:` |
 | `android/app/src/main/java/dev/nxnative/android/Lsfg.java` | 2 | "Not in this build" and the mode line through `DevView.panel` | `// PEANUTS:` / `/* PEANUTS */` |
+
+### Rhythm Heaven Groove on the release list (2026-11-29)
+
+Rhythm Heaven Groove (`0100D9F01D474000`, Rhythm Paradise Groove in Europe) is upstream's profile, brought up on the Mac and iPhone; it goes on the release list for
+0.1.10; a tester played its first three rhythm games at 60 fps on a Lenovo TB520FU (SM8650) with Qualcomm's driver v886.6, and the same with Turnip (Mr Purple T30-toasted). Its host fixes are general and already in the Android host (SDK 21's DSP command list, `pl::GetSharedFont`, the default display
+panel identifier, the truncated automatic block height, `perf_mode boost`), and the Vulkan backend's `ST_FILL` gives its `CPU_NO_ACCESS` texture pools their content.
+No readiness row and no profile change.
+
+| File | Hunks | Change | Marker |
+|---|---|---|---|
+| `android/app/gradle.properties` | 1 | `nxGames` = the release titles (88), Rhythm Heaven Groove last | `# PEANUTS:` comment line above the row |
+| `dm/tools/tests/test_android_frame_rate_games.py` | 1 | its pinned caps (no frame rate rows: the fps_target list, default 60) | `# PEANUTS:` comment line above the row |
+| `dm/games/0100D9F01D474000/README.md` | 1 | Android: on the release list, a tester's first run (Lenovo TB520FU, three rhythm games at 60 fps, Docked); Console mode choosable | `PEANUTS begin`/`end` |
+| `android/app/src/main/java/dev/nxnative/android/ScreenMode.java` | 2 | the game in `FREE` (Console mode a choice, not fixed at Handheld) and its row's note (docked asks for the TV latency calibration) | Peanuts' own file |
+
+Peanuts' own files, no marker: `peanuts/release-titles.txt`, `peanuts/games.tsv` (since 0.1.10), `peanuts/games.json`,
+`android/app/src/peanuts/res/raw/peanuts_games.json`, `peanuts/docs/README.github.md`; `README.md`'s table and the issue forms are generated (`games_catalog.py`, `issue_forms.py`).

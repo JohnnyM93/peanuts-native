@@ -46,6 +46,20 @@ General host changes first needed here; each applies to every game:
 - **SDK 21's DSP command list without magic** (`capture` in `hle_audren.c`), **`pl::GetSharedFont`** for every font at once (`hle_sdk16.c`) and **`vi::GetDefaultDisplayPanelIdentifier`** (`hle_vi.c`): [SDK 21 DSP command header without a magic](../../../docs/reference/audio.md#sdk-21-dsp-command-header-without-a-magic), [Shared fonts requested all at once](../../../docs/reference/services.md#shared-fonts-requested-all-at-once), [Default display panel identifier](../../../docs/reference/services.md#default-display-panel-identifier).
 - **`perf_mode`** (Boost whatever the operation mode, `hle_oe.c`): [dm/games/README.md, Keys](../README.md#keys).
 
+<!-- PEANUTS begin: Android, on the release list (2026-11-29) -->
+## Android
+
+On the release list from 0.1.10 (`peanuts/release-titles.txt`, so in `nxGames` and the default APK), with no readiness row.
+
+- 2026-11-29, Lenovo TB520FU (Snapdragon SM8650, 16 GB, Android 17), Qualcomm's driver v886.6, a test APK of the 0.1.9 tree with this profile; the base 1.0.0 from an `.xci`, built on the phone by the app. The first import stopped on keys older than the game (`prod.keys has no key_area_key_application_14`); with newer keys it built. Played the first three rhythm games at a steady 60 fps with no problems, in Docked: its TV latency calibration needed only a small adjustment and then passed. The tester's report.
+- The same tablet with Turnip (Mr Purple T30-toasted): the same, no problems at 60 fps. The tester's report.
+
+- The host changes this game needed are general and are in the Android host too: SDK 21's DSP command list (`hle_audren.c`), `pl::GetSharedFont` for every font at once (`hle_sdk16.c`), `vi::GetDefaultDisplayPanelIdentifier` (`hle_vi.c`), the truncated automatic block height (`nvn_tex.c`) and `perf_mode boost` (`hle_oe.c`). The Vulkan backend fills a new texture in a `CPU_NO_ACCESS` pool from its storage once (`ST_FILL` in `vka_tex.c`), as `tex_init_fill` does on Metal.
+- `op_mode handheld` makes Handheld the launcher's Console mode default for it (`handheldGames` in `android/app/build.gradle`), which skips the TV latency calibration ([Input](#input)). The game is in `ScreenMode.FREE`, so the player may pick Docked (the row's note says it asks for the calibration once); without it the row was fixed at "Handheld: this game needs it (touch or pointer)", which this game does not need. Both modes draw at 1080p (`perf_mode boost`).
+- In Europe the game is called Rhythm Paradise Groove.
+- Not checked: Handheld mode on the phone, the games past the first three, the shader count, measured frame pacing.
+<!-- PEANUTS end -->
+
 ## Open
 
 - `game.tsv` still describes the game as "In bring-up" (on the Mac it plays from boot through the setup and its TV latency calibration into the first rhythm game, Hoop Trundling, with sound), while AGENTS.md lists it as playable on the iPhone.

@@ -22,13 +22,15 @@ final class ScreenMode {
     static final String[] SHORT = {"Docked", "Handheld"};
     /** Title IDs whose profile says op_mode handheld (build.gradle handheldGames) */
     private static final Set<String> HANDHELD = new HashSet<>(Arrays.asList(BuildConfig.NX_PEANUTS_HANDHELD.split(" ")));
-    /** Handheld in the profile for speed only, not because the game needs it: the player may choose (Fire Emblem: Three Houses, 1080p took 17.4 ms of GPU on the Thor) */
-    private static final Set<String> FREE = Set.of("010055D009F78000");
+    /** Handheld in the profile for speed only, not because the game needs it: the player may choose (Fire Emblem: Three Houses, 1080p took 17.4 ms of GPU on the Thor;
+     *  Rhythm Heaven Groove, handheld only to skip the TV latency calibration docked asks for, the draw size 1080p in both through perf_mode boost) */
+    private static final Set<String> FREE = Set.of("010055D009F78000", "0100D9F01D474000");
     /** What a mode costs in a game, said under its row */
     private static final Map<String, String> NOTES = Map.of(
             "0100000000010000", "Handheld turns off this game's motion moves.",
             "010055D009F78000", "Docked is 1080p and runs below 60 fps on some devices.",
-            "01006BB00C6F0000", "Docked is 1080p and dips below 60 fps on some devices.");
+            "01006BB00C6F0000", "Docked is 1080p and dips below 60 fps on some devices.",
+            "0100D9F01D474000", "Docked asks for a TV latency calibration on the first start: press A on every fourth beat until it passes. Both modes draw at 1080p.");
 
     /** Handheld by default here although the profile says docked: Link's Awakening's 1920x1080 frame took the Thor's GPU 15 ms at the 90th percentile and play dipped to 50 fps; handheld holds 60 */
     private static final Set<String> PREFER_HANDHELD = Set.of("01006BB00C6F0000");
