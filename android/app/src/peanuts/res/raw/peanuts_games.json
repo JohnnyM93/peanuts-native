@@ -1,6 +1,6 @@
 {
   "about": "Written by peanuts/scripts/games_catalog.py from peanuts/release-titles.txt, dm/games/<title ID>/game.tsv and peanuts/games.tsv. Do not edit by hand.",
-  "app_version": "0.1.9",
+  "app_version": "0.1.10",
   "readme_order": [
     "01006BB00C6F0000",
     "01008CF01BAAC000",
@@ -52,6 +52,7 @@
     "01008F6008C5E000",
     "010051C0134F8000",
     "01008BC024FDE000",
+    "010056B015FE8000",
     "0100B8E016F76000",
     "01002B00111A2000",
     "01002C9022770000",
@@ -154,7 +155,8 @@
     "010089701567A000",
     "0100F8D01A06E000",
     "0100A00019DE0000",
-    "010008301AA96000"
+    "010008301AA96000",
+    "0100D9F01D474000"
   ],
   "games": [
     {
@@ -1811,6 +1813,25 @@
       "note": "dm/games/0100F4300BF2C000/README.md"
     },
     {
+      "title_id": "010056B015FE8000",
+      "name": "NieR:Automata The End of YoRHa Edition",
+      "profile_name": "NieR:Automata The End of YoRHa Edition",
+      "builds": [
+        {
+          "version": "v131072",
+          "number": 131072,
+          "display": "1.0.3"
+        }
+      ],
+      "readme_update": "1.0.3",
+      "package": "v131072",
+      "companion": false,
+      "since": "0.1.10",
+      "contributors": [],
+      "profile": "dm/games/010056B015FE8000/game.tsv",
+      "note": "dm/games/010056B015FE8000/README.md"
+    },
+    {
       "title_id": "0100B8E016F76000",
       "name": "NieR:Automata The End of YoRHa Edition (Asian release)",
       "profile_name": "NieR:Automata The End of YoRHa Edition",
@@ -2498,6 +2519,25 @@
       ],
       "profile": "dm/games/01002A000CD48000/game.tsv",
       "note": "dm/games/01002A000CD48000/README.md"
+    },
+    {
+      "title_id": "0100D9F01D474000",
+      "name": "Rhythm Heaven Groove",
+      "profile_name": "Rhythm Heaven Groove",
+      "builds": [
+        {
+          "version": "v0",
+          "number": 0,
+          "display": "1.0.0"
+        }
+      ],
+      "readme_update": "1.0.0",
+      "package": "v0",
+      "companion": false,
+      "since": "0.1.10",
+      "contributors": [],
+      "profile": "dm/games/0100D9F01D474000/game.tsv",
+      "note": "dm/games/0100D9F01D474000/README.md"
     },
     {
       "title_id": "01008C0016544000",

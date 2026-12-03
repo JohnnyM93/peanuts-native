@@ -81,6 +81,17 @@ The objects in `data000.cpk/shader.dat` decode as follows:
 - **M6 Mac, full 220-second opening-flight comparison against `3e77816c`:** baseline/candidate frame rate 59.1/59.5 fps, frame p99 17.58/18.26 ms, peak footprint 2,746/2,022 MB. These are this route's measurements; the M1 performance figures from PR #416 remain author-reported. Both runs reach the route target without crashes, hangs or new red diagnostics; 902 pipeline bases prebuild without failures. At frame 12,000, the candidate's preceding 300 frames contain 11,334 mesh draws and no draws waiting for a mesh pipeline.
 - **Screenshot review:** the raw harness flags the moving formation at 180 seconds (17 dHash bits, RGB difference 8.52). An earlier repeat of unchanged `df694e3` produced a larger RGB difference (16 bits, RGB 9.90). The reviewed images retain all three ships at different positions, with animated effects. This is classified as flight-motion variance; the raw warning is retained. The 100-second flight image does not trigger the comparison threshold.
 
+<!-- PEANUTS begin: Android, on the release list (2026-11-29) -->
+## Android
+
+On the release list from 0.1.10 (`peanuts/release-titles.txt`, so in `nxGames` and the default APK), with no readiness row. **Not run on a phone yet with this title ID.**
+
+- The Asian release ([0100B8E016F76000](../0100B8E016F76000/README.md)) is this profile with its own `main` build and the same `sdk` and `subsdk0`; it plays on an AYN Thor with Turnip at 60 fps (the opening, the ocean flight with combat), and Qualcomm's driver ran its opening cinematic at 36 to 39 fps. Its findings on Android (`place_join_mb 512`, issues #394 and #651) are in both profiles.
+- `fps_limit 60`, `fps_limit_min 30` and `fps_modes 30,40,45,60` are the Asian release's, for the same engine clock (steps of 60 Hz ticks by elapsed time, clamped to one or two a frame); not measured on this build.
+- Only update 1.0.3 has a build row: a base-only dump (many cartridge dumps) is refused as another version unless the player chooses Try anyway.
+- Open: a first Android run of this build, on Turnip and on Qualcomm's driver.
+<!-- PEANUTS end -->
+
 ## Found on this game
 
 - **Offline depth metadata:** [Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree).

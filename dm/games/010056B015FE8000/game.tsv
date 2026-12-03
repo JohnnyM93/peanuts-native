@@ -38,6 +38,11 @@ depth_mode	zero
 # The native clock measures elapsed time; dynamic-resolution thresholds target 60 fps in patches.py.
 present_interval	display
 fps_target	60
+# PEANUTS: Android frame limits (method A), as the Asian release (0100B8E016F76000), whose main is this engine in another build: its native clock steps 60 Hz
+# ticks by elapsed time, clamped to [1, 2] a frame, so 20 runs slow and above 60 runs fast (measured there on the AYN Thor, Turnip; not measured on this build)
+fps_limit	60
+fps_limit_min	30
+fps_modes	30,40,45,60
 # The renderer subtracts two raw timestamp reports to measure its GPU cost.
 gpu_timestamps	segment
 # The game fills texture storage on the CPU and publishes it with mapped-range flushes.

@@ -64,5 +64,7 @@ thermal_cap	1
 # PEANUTS: UE4 FGPUSkinCache binds >1,600 aligned static read-only texel buffers per frame in Hogsmeade; viewing aligned buffers in place eliminates 8-20 MB/frame of per-submission copies and scratch-trim stalls (DM_VK_TBUF_COPY overrides)
 tbuf_copy	off
 fpslocker	0c00fc37b0610fbdb2cf73aed0cc73e7	frame_ms_f32	0xa42c688/0x0	2	0
-fpslocker	0c00fc37b0610fbdb2cf73aed0cc73e7	target_f32	0xa4603a0/0x0	2	0
+# PEANUTS: t.MaxFPS gets 0 (no engine cap), not the target as in the Warehouse row (target_f32): the host's presentation limiter (fps_limit_present) holds the rate
+# alone. With both, Unreal's main thread slept to the cap and, while running, about half the presents came 3-8 ms after the limiter's deadline; with 0, none (README, Frame rate)
+fpslocker	0c00fc37b0610fbdb2cf73aed0cc73e7	zero_i32	0xa4603a0/0x0	2	0
 fpslocker	0c00fc37b0610fbdb2cf73aed0cc73e7	zero_i32	0x9c0eed0/0x0	2	0
