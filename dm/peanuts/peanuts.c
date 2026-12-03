@@ -299,7 +299,14 @@ static void refresh(void) {
 void peanuts_tick(void) {
     pn_ft_note();   // the frame time first: it runs whatever the rest of this tick does
     pn_graph_frame();   // the overlay graph's new bar (peanuts_graph.c)
-    { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); pn_as_frame((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec, nvn_game_fps ? nvn_game_fps() : 60); }   // the game's pace for the audio output (peanuts_audiosync.c)
+    {   // the game's pace for the audio output (peanuts_audiosync.c). PEANUTS: a game on an elapsed-time frame step (hle.h dm_fps_elapsed_step) advances by the time
+        // between frames (at most 1/15 s, as its hooks catch up), so its game time is real time at any cap
+        extern uint8_t *dm_fps_state; static uint64_t last;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (dm_fps_state && __atomic_load_n((const uint32_t *)(dm_fps_state + 0x3c), __ATOMIC_RELAXED) == 1) { uint64_t dt = last && now > last ? now - last : 0; pn_as_frame_ns(now, dt < 66666667ull ? dt : 66666667ull); }
+        else pn_as_frame(now, nvn_game_fps ? nvn_game_fps() : 60);
+        last = now;
+    }   // the game's pace for the audio output (peanuts_audiosync.c)
     g_frames++;
     rt_tick();   // the companion runtime: started at the first presented frame after main is loaded; its ticks come from a timer of its own (rt_thread)
     if (g_frames % REFRESH_EVERY) return;

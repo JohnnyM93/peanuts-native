@@ -11,6 +11,7 @@
 // every later submit. With no frames (paused, in the background) the beat stops and the floor lapses within that interval. The game's own commands are untouched.
 // PN_GPU_FLOOR_BEAT=0 turns it off (the old behaviour; live). It runs only where vka_dev.c found the "highest only" form of the constraint (g_kg_host) and DM_VK_GPU_FLOOR > 0.
 #if defined(__ANDROID__)
+#include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -78,9 +79,17 @@ fail:
 
 // vka_dev.c vka_gpu_floor, at each replayed submission's start, on kernels that take only the "highest" constraint: pct is DM_VK_GPU_FLOOR's level (0: no floor)
 void peanuts_gpu_floor_beat(int pct) {
-    if (pct <= 0 || g_state < 0 || !env_int("PN_GPU_FLOOR_BEAT", 1)) return;   // (live through DM_CTL "env": the floor lapses within the kernel's interval)
+    // PEANUTS: the two switches read again every 0.5 s, not at every call: called at every submission, the two getenv scans were about 4 % of the replay thread in
+    // Rhythm Heaven Groove's RPG mode (about 24 submissions a frame; Lenovo TB520FU). Still live through DM_CTL "env", within 0.5 s
+    static _Atomic int on_c = 1, ms_c = 8; static _Atomic uint64_t env_at;
+    if (pct <= 0 || g_state < 0) return;
     uint64_t now = mono_ns();
-    if (g_state && now - g_last_ns < (uint64_t)env_int("PN_GPU_FLOOR_BEAT_MS", 8) * 1000000ull) return;
+    if (now - atomic_load_explicit(&env_at, memory_order_relaxed) >= 500000000ull) {
+        atomic_store_explicit(&on_c, env_int("PN_GPU_FLOOR_BEAT", 1), memory_order_relaxed); atomic_store_explicit(&ms_c, env_int("PN_GPU_FLOOR_BEAT_MS", 8), memory_order_relaxed);
+        atomic_store_explicit(&env_at, now, memory_order_relaxed);
+    }
+    if (!atomic_load_explicit(&on_c, memory_order_relaxed)) return;   // (live through DM_CTL "env": the floor lapses within the kernel's interval)
+    if (g_state && now - g_last_ns < (uint64_t)atomic_load_explicit(&ms_c, memory_order_relaxed) * 1000000ull) return;
     pthread_mutex_lock(&g_mu);
     if (!g_state) g_state = setup();
     if (g_state > 0) {

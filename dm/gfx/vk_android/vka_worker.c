@@ -186,9 +186,12 @@ static int qs_run_cb(void *c, qs_sub *s) {
     (void)c;
     vka_rp_queue_activate(s->serial); vka_rp_set_queue_origin(s->origin_ll);
     vka_gp_sub_frame(s->frame); vka_exec_sub_frame(s->frame); vka_rp_sub_cont(s->resumed || s->hi > 0); vka_rp_sub_begin(s->fence);   // PEANUTS: the texture prepare's GPU work belongs to this fence
+    { void vka_rp_split_scan(const uint8_t *const *h, int nh); if (!s->resumed && !s->hi) vka_rp_split_scan((const uint8_t *const *)s->h, s->nh); }   // PEANUTS: DM_VK_SPLIT_LOG (vka_exec.c)
+    { int vka_rp_split_try(const uint8_t *const *h, int nh); if (!s->resumed && !s->hi) vka_rp_split_try((const uint8_t *const *)s->h, s->nh); }   // PEANUTS: DM_VK_REC_THREADS (vka_exec.c "The second recorder")
     int parked = 0;
     while (s->hi < s->nh) {
         int r = s->resumed ? vka_rp_resume(&s->cont, s->fence, &s->cont) : vka_rp_exec_pk(s->h[s->hi], s->fence, &s->cont);
+        if (r == 2) { s->hi = s->nh; break; }   // PEANUTS: stopped at the split: the second recorder replays the rest and commits
         if (r) { s->resumed = 1; parked = 1; break; }
         s->resumed = 0; s->hi++;
     }
@@ -239,8 +242,11 @@ void vka_event_replayed(volatile uint32_t *w, uint32_t mode, uint32_t v) {
 // each other events within a frame while its game thread already waits for queue 1's fence, and those frames lost their lighting (issue #98)
 enum { QS_STUCK_NS = 2000000 };
 uint64_t vka_worker_cpu_blocked(void) { return atomic_load(&g_cpu_nwait) > 0 ? atomic_load(&g_cpu_want) : 0; }   // the fence CPU threads block on (0: none)
+static _Atomic uint64_t g_cpu_waits;   // PEANUTS: CPU waits that blocked, counted (vka_worker_cpu_waits: the replay's per-frame count, vka_exec.c)
+uint64_t vka_worker_cpu_waits(void) { return atomic_load_explicit(&g_cpu_waits, memory_order_relaxed); }
 int vka_worker_cpu_wait(uint64_t fence) {
     if (t_worker || g_qs_on <= 0) return 0;
+    atomic_fetch_add_explicit(&g_cpu_waits, 1, memory_order_relaxed);   // PEANUTS
     atomic_fetch_add(&g_cpu_nwait, 1);
     vka_qtrace(QT_CPU_WAIT, 0, fence, 0, 1, 0, 0, 0, NULL);
     uint64_t w = atomic_load(&g_cpu_want); while (w < fence && !atomic_compare_exchange_weak(&g_cpu_want, &w, fence)) {}

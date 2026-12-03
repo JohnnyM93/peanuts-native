@@ -19,20 +19,33 @@
 #include <string.h>
 
 typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has_sc; int64_t copy_stride, copy_img_stride; int rc_skip; vka_dstate d; } qstate;   // what a queue keeps between submissions (d: the draw state, vka_draw.c)
-static qstate S;
+static qstate S_rc[VKA_NREC];
+#define S VKA_RC(S)
 enum { NQS = 8 };
 static qstate g_qs[NQS]; static int g_nqs;
 enum { NSLOT = 8 };
 enum { NCHUNK = 32 };
 static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
-static int g_chunk_draws = -1, g_nx; static uint64_t g_chunk_d0;   // chunk(): draws a part, parts this submission, draws at its part's start
+static int g_chunk_draws = -1, g_nx_rc[VKA_NREC]; static uint64_t g_chunk_d0_rc[VKA_NREC];   // chunk(): draws a part, parts this submission, draws at its part's start
+#define g_nx VKA_RC(g_nx)
+#define g_chunk_d0 VKA_RC(g_chunk_d0)
 static VkCommandPool g_pool;
-static VkCommandBuffer g_cb;   // the submission being recorded (NULL without a device)
+static VkCommandBuffer g_cb_rc[VKA_NREC];   // the submission being recorded (NULL without a device)
+#define g_cb VKA_RC(g_cb)
 VkCommandBuffer vka_rp_cb(void) { return g_cb; }
-typedef struct { int kind; uint32_t mode, v, type; uint64_t addr, q0, q1; } pop;   // kind 1 event, 2 counter report, 3 frame span, 4 report marker (DM_VK_RC_LOG), 5 counted samples-passed report, 6 occlusion queries given back unread (q0..q1: their sequence numbers)
-static pop *g_post; static int g_npost, g_postcap;
+typedef struct { int kind; uint32_t mode, v, type; uint64_t addr, q0, q1; uint32_t rc; } pop;   // PEANUTS: rc: the recorder that posted it (its occlusion query pool, vka.h VKA_RC)   // kind 1 event, 2 counter report, 3 frame span, 4 report marker (DM_VK_RC_LOG), 5 counted samples-passed report, 6 occlusion queries given back unread (q0..q1: their sequence numbers)
+static pop *g_post_rc[VKA_NREC]; static int g_npost_rc[VKA_NREC], g_postcap_rc[VKA_NREC];
+#define g_post VKA_RC(g_post)
+#define g_npost VKA_RC(g_npost)
+#define g_postcap VKA_RC(g_postcap)
 static uint64_t g_frame, g_stat_ops, g_stat_draws, g_stat_skipped;
+static uint64_t g_rdraws_rc[VKA_NREC];   // PEANUTS: this recorder's draws (its parts' sizes: chunk; g_stat_draws is every recorder's, added atomically)
+#define g_rdraws VKA_RC(g_rdraws)
+static uint64_t g_xrec_rc[VKA_NREC], g_xstop_rc[VKA_NREC] = VKA_RC_ALL(UINT64_MAX);   // PEANUTS: records replayed in this submission, and the one the first recorder stops at (the second recorder's start)
+#define g_xrec VKA_RC(g_xrec)
+#define g_xstop VKA_RC(g_xstop)
+void *vka_rc_tp[2];   // PEANUTS: vka.h vka_rc
 static int g_origin_ll = 1, g_queue_origin_ll = 1, g_depth_zero;
 _Atomic int vka_synclog_n;   // DM_VK_SYNCLOG: lines left (mtl_wait)
 #define g_synclog vka_synclog_n
@@ -58,7 +71,10 @@ static rc_ent *rcm_find(uint64_t a) {
     if (!g_rcm_cap || !a) return NULL;
     for (uint32_t i = (uint32_t)(a >> 4) & (g_rcm_cap - 1);; i = (i + 1) & (g_rcm_cap - 1)) { if (g_rcm[i].addr == a) return &g_rcm[i]; if (!g_rcm[i].addr) return NULL; }
 }
-static void rc_note(uint64_t a, uint32_t kind) {   // a report recorded at a
+static pthread_mutex_t g_rcmu = PTHREAD_MUTEX_INITIALIZER;   // PEANUTS: g_rcm, written by either recorder's reports
+static void rc_note_(uint64_t a, uint32_t kind);
+static void rc_note(uint64_t a, uint32_t kind) { pthread_mutex_lock(&g_rcmu); rc_note_(a, kind); pthread_mutex_unlock(&g_rcmu); }
+static void rc_note_(uint64_t a, uint32_t kind) {   // a report recorded at a
     if (!a) return;
     rc_ent *e = rcm_find(a);
     if (!e) {
@@ -195,6 +211,7 @@ void vka_rp_prog_forget(const prog_t *p) {
 }
 
 static void post(pop o) {
+    o.rc = vka_rc();   // PEANUTS: (the recorder's own occlusion queries: oq_done)
     if (g_npost == g_postcap) { g_postcap = g_postcap ? g_postcap * 2 : 64; g_post = realloc(g_post, (size_t)g_postcap * sizeof *g_post); }
     g_post[g_npost++] = o;
 }
@@ -215,12 +232,21 @@ static void post(pop o) {
 // Costs: a query pool of OQ_N (a few hundred KB of driver memory), 16 more bytes per posted report, one vkGetQueryPoolResults per counted report on the completion thread.
 // The replay statistics (DM_VK_STATS) print "occlusion queries per frame: ..."
 enum { OQ_N = 16384, OQ_RB = 256 };   // queries in the ring; results read at a time
-static struct { VkQueryPool pool; int precise; PFN_vkResetQueryPool hreset; PFN_vkGetQueryPoolResults get; } OQ;   // PEANUTS: begin and end through vk (the encoder's query opcodes, #263)
-static int g_oq = -1;                           // 1 counted; 0 the constant 1 (DM_VK_OCCLUSION=0, no device, no host query reset or no pool); -1 not decided yet
-static int g_oq_count, g_oq_fresh, g_oq_open;   // a samples-passed reset came (draws count); a reset since the last report (its count starts from 0); a query is active in the open pass
-static uint32_t g_oq_lost;                      // draws of the segment that count 1 sample each (no query, or skipped by the replay)
-static uint64_t g_oq_head, g_oq_seg0;           // the next query's sequence number; the segment's first
-static _Atomic uint64_t g_oq_ready;             // queries below it are reset and may begin (the completion thread moves it on)
+static struct { VkQueryPool pool; int precise; PFN_vkResetQueryPool hreset; PFN_vkGetQueryPoolResults get; } OQ_rc[VKA_NREC];   // PEANUTS: begin and end through vk (the encoder's query opcodes, #263)
+#define OQ VKA_RC(OQ)
+static int g_oq_rc[VKA_NREC] = VKA_RC_ALL(-1);                           // 1 counted; 0 the constant 1 (DM_VK_OCCLUSION=0, no device, no host query reset or no pool); -1 not decided yet
+#define g_oq VKA_RC(g_oq)
+static int g_oq_count_rc[VKA_NREC], g_oq_fresh_rc[VKA_NREC], g_oq_open_rc[VKA_NREC];   // a samples-passed reset came (draws count); a reset since the last report (its count starts from 0); a query is active in the open pass
+#define g_oq_count VKA_RC(g_oq_count)
+#define g_oq_fresh VKA_RC(g_oq_fresh)
+#define g_oq_open VKA_RC(g_oq_open)
+static uint32_t g_oq_lost_rc[VKA_NREC];                      // draws of the segment that count 1 sample each (no query, or skipped by the replay)
+#define g_oq_lost VKA_RC(g_oq_lost)
+static uint64_t g_oq_head_rc[VKA_NREC], g_oq_seg0_rc[VKA_NREC];           // the next query's sequence number; the segment's first
+#define g_oq_head VKA_RC(g_oq_head)
+#define g_oq_seg0 VKA_RC(g_oq_seg0)
+static _Atomic uint64_t g_oq_ready_rc[VKA_NREC];             // queries below it are reset and may begin (the completion thread moves it on)
+#define g_oq_ready VKA_RC(g_oq_ready)
 static uint64_t g_oq_acc; static pthread_mutex_t g_oq_mu = PTHREAD_MUTEX_INITIALIZER;   // the running count (post_run; vka_fence_cpu may run a submission's effects on another thread)
 static uint64_t g_oqs_reset, g_oqs_rep, g_oqs_const, g_oqs_q, g_oqs_full, g_oqs_skip, g_oqs_fly; static _Atomic uint64_t g_oqs_unav, g_oqs_zero;   // statistics (oq_stats)
 static int oq_on(void) {
@@ -291,18 +317,18 @@ static void oq_done(const pop *o, uint64_t ticks) {   // post_run, after the fen
         for (uint64_t q = o->q0; q < o->q1;) {
             uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(o->q1 - q < OQ_N - s ? o->q1 - q : OQ_N - s); if (k > OQ_RB) k = OQ_RB;
             memset(r, 0, 16 * (size_t)k);
-            VkResult e = OQ.get(V.dev, OQ.pool, s, k, 16 * (size_t)k, r, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);   // (no wait: VK_NOT_READY leaves the unavailable ones 0)
+            VkResult e = OQ_rc[o->rc].get(V.dev, OQ_rc[o->rc].pool, s, k, 16 * (size_t)k, r, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);   // (no wait: VK_NOT_READY leaves the unavailable ones 0)
             for (uint32_t i = 0; i < k; i++) if (e < 0 || !r[2 * i + 1]) { sum++; atomic_fetch_add_explicit(&g_oqs_unav, 1, memory_order_relaxed); } else sum += r[2 * i];
             q += k;
         }
         if (o->mode) g_oq_acc = 0;
         g_oq_acc += sum;
         if (!g_oq_acc) atomic_fetch_add_explicit(&g_oqs_zero, 1, memory_order_relaxed);
-        uint64_t rec[2] = {g_oq_acc, ticks}; memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
+        uint64_t rec[2] = {g_oq_acc, ticks}; if (o->addr) memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);   // PEANUTS: no address: a segment cut at a split (its count goes on in the next report)
     }
     if (o->q1 > o->q0) {   // given back, in order
-        for (uint64_t q = o->q0; q < o->q1;) { uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(o->q1 - q < OQ_N - s ? o->q1 - q : OQ_N - s); OQ.hreset(V.dev, OQ.pool, s, k); q += k; }
-        atomic_store_explicit(&g_oq_ready, o->q1 + OQ_N, memory_order_release);
+        for (uint64_t q = o->q0; q < o->q1;) { uint32_t s = (uint32_t)(q % OQ_N), k = (uint32_t)(o->q1 - q < OQ_N - s ? o->q1 - q : OQ_N - s); OQ_rc[o->rc].hreset(V.dev, OQ_rc[o->rc].pool, s, k); q += k; }
+        atomic_store_explicit(&g_oq_ready_rc[o->rc], o->q1 + OQ_N, memory_order_release);
     }
     pthread_mutex_unlock(&g_oq_mu);
 }
@@ -534,7 +560,8 @@ static void sh_save(unsigned slot) {   // the slot's last use is done: its segme
     for (int i = 0; i < nq && i < SEGQ; i++) { uint64_t t = 0; if (g_sq_get(V.dev, g_sqp, (uint32_t)(slot * SEGQ + (unsigned)i), 1, 8, &t, 8, VK_QUERY_RESULT_64_BIT)) t = 0; g_sh[slot][j][i] = t; }
     atomic_store(&g_sh_use[slot][j], use); g_slot_nq[slot] = 0;
 }
-static int g_sub_cont;
+static int g_sub_cont_rc[VKA_NREC];
+#define g_sub_cont VKA_RC(g_sub_cont)
 void vka_rp_sub_cont(int on) { g_sub_cont = on != 0; }
 void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture prepare, not only when replaying the first handle
     int cont = g_sub_cont; g_sub_cont = 0;
@@ -586,7 +613,14 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
         if (g_sqp) qf.reset(g_cb, g_sqp, (uint32_t)g_sq_base, SEGQ);
     }
     vka_gp_sub_begin(g_cb, g_frame);
-    vka_enc_start(g_cb);
+    {   // PEANUTS: recorded on this thread, not through the encoder (vka_enc.c), when a CPU thread already waits for this submission, or when CPU threads blocked on
+        // the GPU at least DM_VK_ENC_SYNC_WAITS times (live, default 6; 0 = off) in the previous frame: such a frame's submissions are small and waited for one by one
+        // (Rhythm Heaven Groove's RPG mode, about 26 a frame), and some waits begin only after their recording has. Frames with fewer waits keep the encoder
+        static uint64_t fr = UINT64_MAX, w0, prev;
+        if (g_frame != fr) { uint64_t w = vka_worker_cpu_waits(); prev = fr == UINT64_MAX ? 0 : w - w0; w0 = w; fr = g_frame; }
+        int lim = VKA_ENV("DM_VK_ENC_SYNC_WAITS", 6);
+        vka_enc_start(g_cb, (reserved && vka_worker_cpu_blocked() >= reserved) || (lim > 0 && prev >= (uint64_t)lim));
+    }
     vka_barrier(g_cb);   // the host's writes to guest memory before this submission (made available by the submit), and earlier submissions' writes
     if (!cont) { uint64_t tp0 = now_ns(); vka_tex_prepare(g_cb, reserved ? reserved : vka_fence_last() + 1); g_t_prep += now_ns() - tp0;   // PEANUTS: inline submits are serialized; their commit takes the next fence
                  vka_barrier(g_cb); }   // the re-uploads of CPU-written textures before the submission's draws read them
@@ -597,7 +631,8 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
     // the Wild's field on the Thor (Turnip): 47.2 -> 52.5 fps, head 3.4 -> 1.9 ms, GPU clock 615 -> 680 MHz; 64 for the in-pass split was worse (39 fps), 100 and 250 a
     // little worse than 150 (2026-11-21)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150);   // live: from the next submission
-    g_nx = 0; g_chunk_d0 = g_stat_draws;
+    g_nx = 0; g_chunk_d0 = g_rdraws; g_xrec = 0; g_xstop = UINT64_MAX;   // PEANUTS: g_rdraws, the record count (the second recorder)
+    { void pm_sub_begin_(void); pm_sub_begin_(); }   // PEANUTS: DM_VK_PARTMEAS (below)
     g_t_begin += now_ns() - tb0;
 }
 
@@ -607,12 +642,14 @@ void vka_rp_sub_begin(uint64_t reserved) {   // PEANUTS: known before texture pr
 // On the Adreno 840 phone, Donkey Kong Bananza's level recorded ~45 ms a frame before its GPU work (~30 ms) began, and the game waited for that frame's fence (@sync_ms ~64)
 typedef struct { VkCommandBuffer cb; uint32_t q; uint64_t gate; } part_arg;   // q: the part's bottom (part_submit) or top (part_begin) timestamp query, UINT32_MAX = none; gate: see g_gate_next
 // A gate (vka_qsched.h "Waits for the CPU", vka_dev.c "Gates"): the replay's next submission to the queue waits for this value of the gate semaphore (0: none)
-static uint64_t g_gate_next;
+static uint64_t g_gate_next_rc[VKA_NREC];
+#define g_gate_next VKA_RC(g_gate_next)
 static uint64_t gate_take(void) { uint64_t g = g_gate_next; g_gate_next = 0; return g; }
 static void part_submit(const void *a) {   // the part ends and goes to the queue (on the encoder thread when it is on)
     part_arg pa; memcpy(&pa, a, sizeof pa); VkCommandBuffer cb = pa.cb;
     if (pa.q != UINT32_MAX) qf.write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_qp, pa.q);
     VkResult r = vk.vkEndCommandBuffer(cb);
+    { void r2_part(VkCommandBuffer cb); if (!r && vka_rc()) { r2_part(cb); return; } }   // PEANUTS: the second recorder's part: in order after the first recorder's (below)
     VkSemaphore gs = vka_gate_sem(); VkPipelineStageFlags gst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     if (!r) r = vka_submit(cb, 0, pa.gate && gs ? 1 : 0, &gs, &pa.gate, &gst, VK_NULL_HANDLE);
     if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("part of a submission: %d", r); vka_qtrace(QT_SUBMIT_ERR, 0, 0, 0, (uint32_t)r, 0, 0, 0, NULL); }
@@ -638,23 +675,53 @@ static void parts_peek(unsigned k) {
         g_part_seen++;
     }
 }
+// PEANUTS: DM_VK_PARTMEAS=n (live): one line for each part of the next n submissions with draws, to size a split of a submission between two recording threads: the part's
+// draws, the replay thread's CPU and wall time in it, the new images it made, and its records that depend on order across a split (copies, dispatches, barriers, waits,
+// events, counter reports, render conditions, fence syncs, deferred texture binds) with its target and state records. Measurement only: nothing else changes
+static struct { int left, last_env, on; uint64_t cpu0, wall0, d0, img0; uint32_t part, ops[OP_COUNT_], defer; } g_pm_rc[VKA_NREC];
+#define g_pm VKA_RC(g_pm)
+static uint64_t pm_cpu(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static void pm_mark(void) { void vka_tex_new_stats(uint64_t *, uint64_t *); uint64_t ns; g_pm.cpu0 = pm_cpu(); g_pm.wall0 = now_ns(); g_pm.d0 = g_rdraws; vka_tex_new_stats(&g_pm.img0, &ns); memset(g_pm.ops, 0, sizeof g_pm.ops); g_pm.defer = 0; }
+void pm_sub_begin_(void);
+void pm_sub_begin_(void) {
+    int e = VKA_ENV("DM_VK_PARTMEAS", 0); if (e != g_pm.last_env) { g_pm.last_env = e; g_pm.left = e; }
+    g_pm.on = g_pm.left > 0; g_pm.part = 0; if (g_pm.on) pm_mark();
+}
+static inline void pm_op(uint32_t op, const void *a) {
+    if (!g_pm.on) return;
+    g_pm.ops[op < OP_COUNT_ ? op : 0]++;
+    if (op == OP_BIND_TEX) { const p_bind_handles *b = a; if (b->defer) g_pm.defer++; }
+}
+static void pm_part_end(int last) {
+    if (!g_pm.on) return;
+    void vka_tex_new_stats(uint64_t *, uint64_t *); uint64_t im, ns; vka_tex_new_stats(&im, &ns);
+    const uint32_t *o = g_pm.ops; uint64_t d = g_rdraws - g_pm.d0;
+    if (d || last) VLOG("partmeas frame %llu part %u%s: %llu draws, CPU %.2f ms, wall %.2f ms, new images %llu; copies %u, clears %u, dispatches %u, barriers %u, waits %u, events %u, reports %u (resets %u), render cond %u, fence syncs %u, deferred tex binds %u, set rt %u, ub updates %u",
+        (unsigned long long)g_frame, ++g_pm.part, last ? " (last)" : "", (unsigned long long)d, (pm_cpu() - g_pm.cpu0) / 1e6, (now_ns() - g_pm.wall0) / 1e6, (unsigned long long)(im - g_pm.img0),
+        o[OP_COPY_B2B] + o[OP_COPY_B2T] + o[OP_COPY_T2B] + o[OP_COPY_T2T] + o[OP_COPY_STRIDE], o[OP_CLEAR_COLOR] + o[OP_CLEAR_DS] + o[OP_CLEAR_TEX] + o[OP_CLEAR_BUF], o[OP_DISPATCH], o[OP_BARRIER],
+        o[OP_WAIT_EVENT] + o[OP_WAIT_SYNC], o[OP_SIGNAL_EVENT], o[OP_REPORT_COUNTER], o[OP_RESET_COUNTER], o[OP_RENDER_COND], o[OP_FENCE_SYNC], g_pm.defer, o[OP_SET_RT], o[OP_UPDATE_UB]);
+    if (last) { if (d || g_pm.part > 1) g_pm.left--; g_pm.on = 0; } else pm_mark();
+}
 static uint64_t g_cur_fence;   // (below)
+static VkCommandPool g_r2pool; static VkCommandBuffer g_r2cb[NSLOT], g_r2x[NSLOT][NCHUNK];   // PEANUTS: the second recorder's (The second recorder, below)
 static void chunk(void) {
     unsigned k = (g_slot_i - 1) % NSLOT;
-    parts_peek(k);
+    int r2 = vka_rc() != 0; VkCommandBuffer *xs = r2 ? g_r2x[k] : g_slot[k].x; VkCommandPool pool = r2 ? g_r2pool : g_pool;   // PEANUTS: each recorder its own pool
+    if (!r2) parts_peek(k);
     if (g_nx >= NCHUNK) return;
-    if (!g_slot[k].x[g_nx]) {
+    if (!xs[g_nx]) {
         vka_enc_sync();   // the pool: not while the encoder thread records into one of its command buffers
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-        if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[k].x[g_nx])) { g_slot[k].x[g_nx] = VK_NULL_HANDLE; g_nx = NCHUNK; return; }
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        if (vk.vkAllocateCommandBuffers(V.dev, &ai, &xs[g_nx])) { xs[g_nx] = VK_NULL_HANDLE; g_nx = NCHUNK; return; }
     }
-    VkCommandBuffer next = g_slot[k].x[g_nx++];
+    VkCommandBuffer next = xs[g_nx++];
     // The part's bottom and the next part's top timestamps (the slot's queries were reset at the submission's start, in its first part)
-    uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1;
+    uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1 && !r2;   // PEANUTS: the second recorder's parts have none
     part_arg pe = {g_cb, ts ? k * QPS + 2 * (part - 1) + 1 : UINT32_MAX, gate_take()}, pb = {next, ts ? k * QPS + 2 * part : UINT32_MAX, 0};
     if (ts) g_slot_parts[k] = part + 1;
+    pm_part_end(0);
     if (VKA_ENV("DM_VK_PARTLOG", 0)) { char zb[400]; vka_rp_zstats(zb, sizeof zb);
-        VLOG("part %u of the submission of frame %llu ended at %.3f s: %llu draws%s", part, (unsigned long long)g_frame, now_ns() / 1e9, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
+        VLOG("part %u of the submission of frame %llu ended at %.3f s: %llu draws%s", part, (unsigned long long)g_frame, now_ns() / 1e9, (unsigned long long)(g_rdraws - g_chunk_d0), zb); }
     vka_gbar_settle(g_cb);   // a game barrier left pending (vka_gbar.c), in this part: it covers the parts after it
     vka_ub_flush();          // PEANUTS: flush outside-pass deferred inline uniform updates before part submit
     vka_up_flush(); vka_up_throttle();   // the upload batch goes first: the part may use what it made (vka_dev.c "Upload batches")
@@ -665,7 +732,7 @@ static void chunk(void) {
     vka_qtrace(QT_PART, S.serial, g_cur_fence, 0, part, 0, 0, 0, NULL);
     g_cb = next; vka_gbar_cb(g_cb);
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
-    g_chunk_d0 = g_stat_draws; g_n_chunks++;
+    g_chunk_d0 = g_rdraws; g_n_chunks++;
 }
 // PEANUTS: DM_VK_CHUNK_PASS's default, on its own line to change after a wider comparison: 150 since 2026-11-21 (was 600), measured only on Breath of the Wild with
 // Turnip (see DM_VK_CHUNK above). Each in-pass split ends the pass and opens it again with loadOp LOAD, a store and a load of its targets on a tiler, in every game
@@ -684,7 +751,7 @@ static inline void chunk_check(void) {
         } else ob = 1;
     }
     if (!g_cb || g_nx >= NCHUNK) return;   // no part left: chunk() would do nothing and leave the draw count, so every later draw would end its pass
-    uint64_t in = g_stat_draws - g_chunk_d0;
+    uint64_t in = g_rdraws - g_chunk_d0;
     if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
     int cp = VKA_ENV("DM_VK_CHUNK_PASS", VKA_CHUNK_PASS_DEFAULT);   // PEANUTS: the default above
     if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) {
@@ -722,14 +789,16 @@ static pop *carry_take(uint64_t fence, uint64_t signal, pop *ops, int *n) {
     free(ops); *n = tot; return all;
 }
 static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal);
-uint64_t vka_rp_sub_commit(uint64_t reserved) { uint64_t t0 = now_ns(), f = sub_commit(reserved, 0, 0); g_t_commit += now_ns() - t0; return f; }
+static int r2_active(void); static uint64_t r2_commit(uint64_t reserved, int has_sig, uint64_t signal);   // PEANUTS: (The second recorder)
+uint64_t vka_rp_sub_commit(uint64_t reserved) { if (r2_active()) return r2_commit(reserved, 0, 0); uint64_t t0 = now_ns(), f = sub_commit(reserved, 0, 0); g_t_commit += now_ns() - t0; return f; }
 // The worker's commit with qs_commit's timeline value (0: no signal: its effects wait for the commit that signals past its fence)
-uint64_t vka_rp_sub_commit_sig(uint64_t reserved, uint64_t signal) { uint64_t t0 = now_ns(), f = sub_commit(reserved, 1, signal); g_t_commit += now_ns() - t0; return f; }
+uint64_t vka_rp_sub_commit_sig(uint64_t reserved, uint64_t signal) { if (r2_active()) return r2_commit(reserved, 1, signal); uint64_t t0 = now_ns(), f = sub_commit(reserved, 1, signal); g_t_commit += now_ns() - t0; return f; }
 static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     uint64_t fence = reserved ? reserved : vka_fence_next(); g_cur_fence = 0;
     {   // (diagnostic) g_post and g_carry have no lock: one thread commits
         static _Atomic(void *) tp; void *me = __builtin_thread_pointer(), *was = NULL;
-        if (!atomic_compare_exchange_strong(&tp, &was, me) && was != me) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("submission commit on another thread than the first (fence %llu, signal %llu)", (unsigned long long)fence, (unsigned long long)signal); atomic_store(&tp, me); }
+        if (!vka_rc() && !atomic_compare_exchange_strong(&tp, &was, me) && was != me) {   // PEANUTS: (the second recorder commits the submissions it ends)
+            static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("submission commit on another thread than the first (fence %llu, signal %llu)", (unsigned long long)fence, (unsigned long long)signal); atomic_store(&tp, me); }
     }
     if (!has_sig) signal = fence;
     if (g_rc_rec) { g_rc_subf[g_n_sub % 64].sub = g_n_sub; g_rc_subf[g_n_sub % 64].fence = fence; g_rc_rec = 0; }   // (rc_sub_done)
@@ -742,6 +811,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     if (!g_cb) { if (signal) vka_fence_cpu(signal, ops, n, post_run); else free(ops); return fence; }
     vka_rp_end();
     vka_ub_flush();   // PEANUTS: flush outside-pass deferred inline uniform updates before submission end
+    pm_part_end(1);
     if (VKA_ENV("DM_VK_PARTLOG", 0) && g_nx) { char zb[400]; vka_rp_zstats(zb, sizeof zb); VLOG("last part of the submission of frame %llu: %llu draws%s", (unsigned long long)g_frame, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_disp_settle(g_cb);   // the submission's last dispatches before the steps below and the next submission's (vka_draw.c "Dispatch order")
     vka_rw_point(g_cb, 'e', 0, 0, 0); vka_rw_commit(fence);   // DM_VK_RANGE_WATCH: the bytes at the submission's end, logged once it is done
@@ -1581,8 +1651,12 @@ static void not_yet(uint32_t op) {
     g_stat_skipped++;
     VRED_ONCE("DrawTexture (op %u) is not on Vulkan yet: skipped from now on", op);
 }
+static int r2_first_half_report(uint64_t a, uint32_t *kind);   // PEANUTS: (The second recorder, below)
 static int rc_known(uint64_t a, uint64_t *v) {   // a counter at a: 1 = known (*v), 0 = unknown (the condition draws; Render conditions, above)
-    const rc_ent *e = rcm_find(a);
+    {   // PEANUTS: the second recorder replays the second half while the first half is recorded: a report the first half makes is pending here, as it is when one thread reaches this
+        uint32_t k; if (DM_GAME_RENDER_COND && r2_first_half_report(a, &k)) { if (k != RCK_TS) return 0; *v = 0; return 1; }
+    }
+    pthread_mutex_lock(&g_rcmu); rc_ent ec, *e = rcm_find(a); if (e) { ec = *e; e = &ec; } pthread_mutex_unlock(&g_rcmu);   // PEANUTS: a copy under the lock
     if (e && (e->kind == RCK_TS || VKA_ENV("DM_VK_RC_QUERY_MEM", 0) == 0)) {   // DM_VK_RC_QUERY_MEM=1: other counters' records read from memory, as before a9f7d1ac (A/B only)
         if (e->kind == RCK_CONST) return 0;
         if (!rc_sub_done(e->sub)) { if (e->kind != RCK_TS) return 0; *v = 0; return 1; }
@@ -1657,9 +1731,16 @@ static void rcl_op(uint32_t op, const void *a) {   // after the op ran
 // translated task / mesh shaders read their workgroup's number as WorkgroupId.x; [RED] once when a record as the CPU sees it has one). DM_VK_MESH_IND=0 draws from the
 // record itself, as before (nothing)
 enum { MDX_MAX = 1024 };
-static struct { uint64_t ind; VkBuffer buf; VkDeviceSize off; } g_mdx[MDX_MAX];
-static int g_mdx_n; static uint64_t g_mdx_ep = 1, g_mdx_scan_ep, g_mdx_sub = ~0ull, g_mdx_copies, g_mdx_splits, g_mdx_scans;
-static const uint8_t *g_xret[17]; static int g_nxret;   // exec's return points (the records after each OP_CALL being run), for the look-ahead
+static struct { uint64_t ind; VkBuffer buf; VkDeviceSize off; } g_mdx_rc[VKA_NREC][MDX_MAX];
+#define g_mdx VKA_RC(g_mdx)
+static int g_mdx_n_rc[VKA_NREC]; static uint64_t g_mdx_ep_rc[VKA_NREC] = VKA_RC_ALL(1), g_mdx_scan_ep_rc[VKA_NREC], g_mdx_sub_rc[VKA_NREC] = VKA_RC_ALL(~0ull), g_mdx_copies, g_mdx_splits, g_mdx_scans;
+#define g_mdx_n VKA_RC(g_mdx_n)
+#define g_mdx_ep VKA_RC(g_mdx_ep)
+#define g_mdx_scan_ep VKA_RC(g_mdx_scan_ep)
+#define g_mdx_sub VKA_RC(g_mdx_sub)
+static const uint8_t *g_xret_rc[VKA_NREC][17]; static int g_nxret_rc[VKA_NREC];   // exec's return points (the records after each OP_CALL being run), for the look-ahead
+#define g_xret VKA_RC(g_xret)
+#define g_nxret VKA_RC(g_nxret)
 static void mdx_write(void) { if (g_mdx_n || g_mdx_scan_ep == g_mdx_ep) { g_mdx_ep++; g_mdx_n = 0; } }
 static void mdx_sub(void) { if (g_mdx_sub != g_n_sub) { g_mdx_sub = g_n_sub; g_mdx_ep++; g_mdx_n = 0; } }
 static int mdx_find(uint64_t ind) { for (int i = 0; i < g_mdx_n; i++) if (g_mdx[i].ind == ind) return i; return -1; }
@@ -1729,7 +1810,10 @@ int vka_mdx_args(uint64_t ind, VkBuffer *b, VkDeviceSize *o) {
 enum { MEMU_BEGIN, MEMU_ADD, MEMU_SETUP, MEMU_TASK, MEMU_DIST, MEMU_MESH, MEMU_END };
 int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8_t *p, int idx, int bars);
 int vka_memu_on(void); int vka_memu_has(const uint8_t *p); void vka_memu_cur(const uint8_t *p); void vka_memu_bar_met(int kept);
-static int g_memu_cover; static uint64_t g_memu_sub = ~0ull; static vka_dstate g_memu_st;
+static int g_memu_cover_rc[VKA_NREC]; static uint64_t g_memu_sub_rc[VKA_NREC] = VKA_RC_ALL(~0ull); static vka_dstate g_memu_st_rc[VKA_NREC];
+#define g_memu_cover VKA_RC(g_memu_cover)
+#define g_memu_sub VKA_RC(g_memu_sub)
+#define g_memu_st VKA_RC(g_memu_st)
 enum { MEMU_STOP_BARRIER, MEMU_STOP_UB, MEMU_STOP_RT, MEMU_STOP_DISPATCH, MEMU_STOP_COPY, MEMU_STOP_WAIT, MEMU_STOP_COND, MEMU_STOP_OTHER, MEMU_STOP_LIMIT, MEMU_STOP_HOIST, MEMU_STOP_N };
 static uint64_t g_memu_stop[MEMU_STOP_N];
 static int memu_cross(void) { return VKA_ENV("DM_VK_MESH_EMU_BAR", 1) && VKA_ENV("DM_VK_BAR_KEEP", 1); }
@@ -1801,8 +1885,11 @@ static void memu_scan(const uint8_t *p) {
     memu_walk(p, MEMU_MESH);
     vka_memu_batch(MEMU_END, NULL, NULL, NULL, 0, 0);
 }
+int nvn_mesh_recorded(void);   // hle_nvn.c
+// PEANUTS: no look-ahead before the game has recorded a mesh draw: none can be ahead (the walk found none and stopped at the next barrier not kept, dispatch or copy: 4 % of
+// the replay thread in Tears of the Kingdom, which has none). DM_VK_MESH_SCAN_ALWAYS=1 (live): look ahead anyway, as before
 static void memu_before_draw(const uint8_t *p, const p_draw *d) {
-    if (!vka_memu_on()) return;
+    if (!vka_memu_on() || (!nvn_mesh_recorded() && !VKA_ENV("DM_VK_MESH_SCAN_ALWAYS", 0))) return;
     if (g_memu_sub != g_n_sub) { g_memu_sub = g_n_sub; g_memu_cover = 0; }
     int mesh = d && d->prim == NVN_PRIM_MESH;
     if (!vka_rp_on()) { if (!g_memu_cover || (mesh && !vka_memu_has(p))) memu_scan(p); }
@@ -1822,10 +1909,50 @@ static int mdi_rest(uint32_t op, const void *a, uint32_t size) {   // (a multi-d
     if (op == OP_DRAW_IDX) { if (size - 8 < sizeof(p_draw_idx)) return 0; const p_draw_idx *d = a; return d->mdi_cnt && d->mdi_i > 0 && vka_mdi_gpu(1, d->prim, d->mdi_n, d->mdi_stride); }
     return 0;
 }
+// PEANUTS begin: render targets owned by the replay. A SET_RT record carries snapshots of its texture objects in the game's command memory (hle_nvn.c tex_snap), and the queue
+// keeps the targets between submissions (qstate S, g_qs; the open pass R, its pending clears PC), as NVN does: Rhythm Heaven Groove sets its targets in one command buffer,
+// draws into them from a later one, and has reused the first one's memory by then, so the replay read other records as textures (impossible sizes refused by img_create_,
+// players drawn into nothing, a Turnip crash in vkCreateImage before that). Each target is copied here when its SET_RT is replayed, keyed by the object's bytes (its
+// serial among them): the same texture object gives the same pointer whichever record set it, so rt_same (pointer equality) now also finds the same targets set again by
+// another record, as vka_draw.c's R.rt comment means it to. Entries are kept (one per distinct texture object state: render targets the game made); a full table keeps
+// the record's pointers, as before
+enum { RTO_CAP = 1 << 16, RTO_IDX = 1 << 17, RTO_CHUNK = 1024 };
+typedef struct { tex_t t; } rto_ent;
+static rto_ent *g_rto[RTO_CAP / RTO_CHUNK]; static uint32_t *g_rto_idx, g_rto_n;
+static const tex_t *rt_own(const tex_t *t) {
+    if (!t) return NULL;
+    if (!g_rto_idx && !(g_rto_idx = calloc(RTO_IDX, sizeof *g_rto_idx))) return t;
+    uint64_t h = 1469598103934665603ull; const uint8_t *b = (const uint8_t *)t;
+    for (size_t i = 0; i < sizeof *t; i++) h = (h ^ b[i]) * 1099511628211ull;
+    for (uint32_t k = (uint32_t)h & (RTO_IDX - 1);; k = (k + 1) & (RTO_IDX - 1)) {
+        uint32_t e = g_rto_idx[k];
+        if (!e) break;
+        rto_ent *x = &g_rto[(e - 1) / RTO_CHUNK][(e - 1) % RTO_CHUNK];
+        if (!memcmp(&x->t, t, sizeof *t)) return &x->t;
+    }
+    if (g_rto_n >= RTO_CAP && VKA_ENV("DM_VK_RTO_RESET", 1)) {   // PEANUTS: full: a new table. The old copies stay until the next fill (the pass, pending clears and queue state
+        static rto_ent *old[RTO_CAP / RTO_CHUNK]; static unsigned fills;   // hold pointers into it, all set again within frames); targets read from command memory had TotK draw into
+        for (int i = 0; i < RTO_CAP / RTO_CHUNK; i++) { free(old[i]); old[i] = g_rto[i]; g_rto[i] = NULL; }   // other bytes for a frame once its command memory was reused
+        memset(g_rto_idx, 0, RTO_IDX * sizeof *g_rto_idx); g_rto_n = 0;
+        if (++fills <= 4 || !(fills & 63)) VLOG("render target copies: the table was full (%d); started again (%u times)", RTO_CAP, fills);
+    }
+    if (g_rto_n >= RTO_CAP) { static int once; if (!once++) VRED("render target copies: the table is full (%d); targets read from the game's command memory from now on", RTO_CAP); return t; }
+    uint32_t n = g_rto_n;
+    if (!g_rto[n / RTO_CHUNK] && !(g_rto[n / RTO_CHUNK] = malloc(RTO_CHUNK * sizeof(rto_ent)))) return t;
+    rto_ent *x = &g_rto[n / RTO_CHUNK][n % RTO_CHUNK]; memcpy(&x->t, t, sizeof *t); g_rto_n = n + 1;
+    for (uint32_t k = (uint32_t)h & (RTO_IDX - 1);; k = (k + 1) & (RTO_IDX - 1)) if (!g_rto_idx[k]) { g_rto_idx[k] = n + 1; break; }
+    return &x->t;
+}
+static void rt_own_all(p_set_rt *r) { static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);   // PEANUTS: the table is shared by the recorders
+    for (int i = 0; i < 8; i++) r->color[i] = rt_own(r->color[i]); r->depth = rt_own(r->depth); pthread_mutex_unlock(&mu); }
+// PEANUTS end
 static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk holds where it goes on)
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         const void *a = p + 8;
+        if (h.op != OP_END && h.op != OP_JUMP && h.op != OP_CALL) { if (g_xrec == g_xstop) { int r2_walk_ok(void); if (r2_walk_ok()) return 2; g_xstop = UINT64_MAX; } g_xrec++; }   // PEANUTS: the split (the second recorder goes on from here)
+        pm_op(h.op, p + 8);
+        p_set_rt srt; if (h.op == OP_SET_RT) { srt = *(const p_set_rt *)a; rt_own_all(&srt); a = &srt; }   // PEANUTS: render targets owned by the replay (rt_own)
         if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX) && h.size >= 8 && mdi_rest(h.op, a, h.size)) { p += h.size; continue; }
         if (g_memu_cover && !memu_allowed(h.op) && !(h.op == OP_BARRIER && memu_cross())) g_memu_cover = 0;   // (mesh draws through compute: the look-ahead stopped here)
         int bar_kept = 0;   // a game barrier taken inside the open pass (vka_rp_game_barrier): no pass end, no full barrier
@@ -1865,7 +1992,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_BEGIN: break;
         case OP_JUMP: memcpy(&p, a, 8); continue;
         case OP_CALL: { uint64_t t; memcpy(&t, a, 8);
-            if (depth < 16) { g_xret[g_nxret++] = p + h.size; int pk = exec((const uint8_t *)(uintptr_t)t, depth + 1); g_nxret--; if (pk) return 1; } else VRED_ONCE("command lists nested deeper than 16");
+            if (depth < 16) { g_xret[g_nxret++] = p + h.size; int pk = exec((const uint8_t *)(uintptr_t)t, depth + 1); g_nxret--; if (pk) return pk; }   // PEANUTS: 2 = stopped at the split else VRED_ONCE("command lists nested deeper than 16");
             break; }
         case OP_SIGNAL_EVENT: { uint64_t val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4); post((pop){1, m, v, 0, val});
             vka_event_replayed((volatile uint32_t *)(uintptr_t)val, m, v); break; }
@@ -1878,7 +2005,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
             break;
         case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
             uint32_t q = 0;
-            if (g_sqp && g_cb && g_sq_n < SEGQ && (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP)) {
+            if (g_sqp && g_cb && g_sq_n < SEGQ && !vka_rc() && (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP)) {   // PEANUTS: !vka_rc(): the slot's segment queries are the first recorder's (the second one's reports take the completion time)
                 q = (uint32_t)(g_sq_base + g_sq_n++) + 1;
                 struct { VkCommandBuffer cb; VkPipelineStageFlagBits st; uint32_t q; } w = {g_cb, t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q - 1};
                 if (!vka_enc_call(seg_write, &w, sizeof w)) seg_write(&w);
@@ -1894,7 +2021,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_cur_fence ? g_cur_fence : vka_fence_last() + 1; s->fenced = 1; break; }   // the fence this submission commits with
         case OP_RENDER_COND: { const p_render_cond *rc = a;
             if (rc->mode >= 2) S.rc_skip = rc->mode == 3;
-            else { uint64_t x, y; int known = rc_known(rc->addr, &x) && rc_known(rc->addr + 16, &y); S.rc_skip = known && (rc->mode ? x == y : x != y); }
+            else { uint64_t x, y; int known = rc_known(rc->addr, &x) && rc_known(rc->addr + 16, &y); S.rc_skip = known && (rc->mode ? x == y : x != y) && !VKA_ENV("DM_VK_RC_NOSKIP", 0); }   // PEANUTS: DM_VK_RC_NOSKIP=1: report conditions always draw (flicker test)
             break; }
         case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) oq_reset(); break; }
         case OP_CLEAR_BUF: mdx_write(); if (g_cb) { const p_clear_buf *cb = a; vka_rw_pre(g_cb); buf_fill(cb->addr, cb->size, cb->value); vka_barrier(g_cb); vka_rw_point(g_cb, 'f', 0, cb->value, cb->addr); } break;
@@ -1912,10 +2039,10 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_DLSS: if (!S.rc_skip && g_cb) dlss_eval(a); break;
         case OP_BARRIER: if (g_cb && !bar_kept) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)
         case OP_DRAW: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                      if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
+                      if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); __atomic_fetch_add(&g_stat_draws, 1, __ATOMIC_RELAXED); g_rdraws++; mdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
                           vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DRAW_IDX: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                          if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
+                          if (!S.rc_skip && g_cb) { p_draw_idx t; __atomic_fetch_add(&g_stat_draws, 1, __ATOMIC_RELAXED); g_rdraws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
                           vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DISPATCH: mdx_write(); if (!S.rc_skip && g_cb) vka_dispatch(&S.d, a); break;
         case OP_TF_STATE: vka_tf_state(a, g_cb); break;   // PEANUTS: transform feedback's byte counts, and what was captured copied out at End / Pause (vka_tf.c); the state itself: vka_state_op above
@@ -1925,6 +2052,70 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         if (g_rcl) rcl_op(h.op, a);
         if (h.size < 8) { VRED("command record of size %u at %p (op %u): the list is cut here", h.size, (const void *)p, h.op); return 0; }
         p += h.size;
+    }
+}
+// PEANUTS: the split scan (plan: one submission recorded by two threads). DM_VK_SPLIT_LOG=1 (live): before a submission with draws is replayed, its records are walked (lists
+// called and jumped to followed, as exec does) and the point where a second recorder would start is chosen: the first SET_RT at or after half its draws (a pass boundary).
+// Every 300 such submissions one line: how many had a split point, the halves' draws, and what the second half holds that a second recorder must handle or that rules a
+// split out (waits, transform feedback, DLSS, copies and buffer clears, events, fence syncs, counter reports and resets, render conditions, inline uniform updates, dispatches).
+// Measurement only: nothing is recorded differently
+enum { SPL_WAIT, SPL_TF, SPL_DLSS, SPL_COPY, SPL_EVENT, SPL_FENCE, SPL_REPORT, SPL_RESET, SPL_RCOND, SPL_UB, SPL_DISP, SPL_N };
+static const char *const spl_name[SPL_N] = {"waits", "transform feedback", "DLSS", "copies/buffer clears", "events", "fence syncs", "counter reports", "counter resets", "render conditions", "inline uniform updates", "dispatches"};
+static int spl_kind(uint32_t op) {
+    switch (op) {
+    case OP_WAIT_EVENT: case OP_WAIT_SYNC: return SPL_WAIT;
+    case OP_TF_BIND: case OP_TF_STATE: return SPL_TF;
+    case OP_DLSS: return SPL_DLSS;
+    case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_BUF: case OP_CLEAR_TEX: return SPL_COPY;
+    case OP_SIGNAL_EVENT: return SPL_EVENT;
+    case OP_FENCE_SYNC: return SPL_FENCE;
+    case OP_REPORT_COUNTER: return SPL_REPORT;
+    case OP_RESET_COUNTER: return SPL_RESET;
+    case OP_RENDER_COND: return SPL_RCOND;
+    case OP_UPDATE_UB: return SPL_UB;
+    case OP_DISPATCH: return SPL_DISP;
+    default: return -1;
+    }
+}
+typedef struct { uint64_t draws, split_at, after, recs_before; int found, depth; uint32_t n[SPL_N]; } spl_res;
+static void spl_walk(const uint8_t *const *h, int nh, spl_res *r, uint64_t want) {   // want: the draw count from which a SET_RT is the split (UINT64_MAX: count only)
+    uint64_t d = 0, recs = 0;
+    for (int hi = 0; hi < nh; hi++) {
+        const uint8_t *p = h[hi], *ret[17]; int nret = 0;
+        for (uint32_t guard = 0; p && guard < 4000000; guard++) {
+            op_hdr hd; memcpy(&hd, p, sizeof hd); const uint8_t *a = p + 8;
+            if (hd.op == OP_END) { if (!nret) break; p = ret[--nret]; continue; }
+            if (hd.op == OP_JUMP) { memcpy(&p, a, 8); continue; }
+            if (hd.op == OP_CALL) { if (nret == 17) break; ret[nret++] = p + hd.size; memcpy(&p, a, 8); continue; }
+            if (hd.size < 8) break;
+            if (want != UINT64_MAX && !r->found && hd.op == OP_SET_RT && d >= want) { r->found = 1; r->split_at = d; r->depth = nret; r->recs_before = recs; }
+            if (r->found) { int k = spl_kind(hd.op); if (k >= 0) r->n[k]++; }
+            if (hd.op == OP_DRAW || hd.op == OP_DRAW_IDX) { d++; if (r->found) r->after++; }
+            recs++; p += hd.size;
+        }
+    }
+    r->draws = d;
+}
+void vka_rp_split_scan(const uint8_t *const *h, int nh) {
+    if (!VKA_ENV("DM_VK_SPLIT_LOG", 0) || nh <= 0) return;
+    static uint64_t n_sub, n_found, d_all, d_first, d_second, recs_all, deep, blocked, tot[SPL_N];
+    spl_res c = {0}; spl_walk(h, nh, &c, UINT64_MAX);
+    if (c.draws < 200) return;   // (small submissions stay on one thread)
+    spl_res r = {0}; spl_walk(h, nh, &r, c.draws / 2);
+    n_sub++;
+    if (r.found) {
+        n_found++; d_all += r.draws; d_first += r.split_at; d_second += r.after; recs_all += r.recs_before; if (r.depth) deep++;
+        for (int k = 0; k < SPL_N; k++) tot[k] += r.n[k];
+        if (r.n[SPL_WAIT] || r.n[SPL_TF] || r.n[SPL_DLSS]) blocked++;
+    }
+    if (n_sub >= 300) {
+        char b[700]; size_t o = 0; b[0] = 0;
+        for (int k = 0; k < SPL_N && o < sizeof b; k++) if (tot[k]) o += (size_t)snprintf(b + o, sizeof b - o, "%s%s %.1f", o ? ", " : "", spl_name[k], n_found ? (double)tot[k] / n_found : 0.0);
+        VLOG("split scan over %llu submissions of 200+ draws: %llu with a split point (%llu inside a called list), %llu of them ruled out by a wait, transform feedback or DLSS in the second half; "
+             "per split submission: %.0f draws, %.0f before the split and %.0f after, %.0f records walked before it; the second half holds per submission: %s",
+             (unsigned long long)n_sub, (unsigned long long)n_found, (unsigned long long)deep, (unsigned long long)blocked, n_found ? (double)d_all / n_found : 0.0,
+             n_found ? (double)d_first / n_found : 0.0, n_found ? (double)d_second / n_found : 0.0, n_found ? (double)recs_all / n_found : 0.0, b[0] ? b : "nothing of these");
+        n_sub = n_found = d_all = d_first = d_second = recs_all = deep = blocked = 0; memset(tot, 0, sizeof tot);
     }
 }
 // A gate at a wait of the submission being replayed (vka_worker.c): what it recorded so far goes to the queue as a part of its own (when a part is left), so only the
@@ -1951,6 +2142,7 @@ int vka_rp_exec_pk(const uint8_t *handle, uint64_t fence, qs_cont *out) {
     if (fence) g_cur_fence = fence;
     if (!handle) return 0;
     g_pk = out; g_nxret = 0; int r = exec(handle, 0); g_pk = NULL; g_nxret = 0;
+    { void r1_split_stop(void); if (r == 2) r1_split_stop(); }   // PEANUTS: the second recorder goes on from here
     return r;
 }
 // Goes on where a park stopped (c): the rest of the innermost list, then each caller's rest, outermost last
@@ -1962,5 +2154,291 @@ int vka_rp_resume(const qs_cont *c, uint64_t fence, qs_cont *out) {
     for (int i = k.nret - 1; !r && i >= 0; i--) { g_nxret = i; if (exec(k.ret[i], i)) r = 1; }
     g_pk = NULL; g_nxret = 0;
     return r;
+}
+
+// ---------- PEANUTS: the second recorder (DM_VK_REC_THREADS) ----------
+// A submission of many draws (DM_VK_SPLIT_MIN, default 1,000) is recorded by two threads: the replay thread records it up to a split, the first SET_RT at or after
+// DM_VK_SPLIT_PCT (default 50) % of its draws (a pass boundary), and this thread records the rest at the same time, each through its own encoder thread (vka_enc.c), command
+// pool and per-recorder state (vka.h VKA_RC). The second recorder starts from the draw state at the split, which a state-only walk of the first half gives (exec's state
+// steps, nothing recorded), and with a full barrier; its parts are held until the first recorder's last part is on the queue, then go in order, and it commits the
+// submission with the first recorder's completion effects ahead of its own. Occlusion queries: each recorder has its own pool; the first recorder's segment open at the
+// split goes with a record that only adds to the running count (no address), so the second recorder's first report counts from there. A report of the first half is
+// pending for the second recorder's render conditions, as it is when one thread reaches them. Not split: a second half with a GPU wait, transform feedback or DLSS, a
+// submission not recorded through the encoder, a GPU hang. DM_VK_REC_THREADS=1 (live, the default): one thread, as before
+static struct {
+    pthread_mutex_t mu; pthread_cond_t cv; pthread_t th; int up;
+    int active, job;                                   // a split submission is replayed; a job waits for the second recorder
+    const uint8_t **h; int nh, hs; const uint8_t *p, *ret[17]; int nret;   // where the second recorder starts (as vka_rp_resume's continuation), the later handles
+    qstate s2, s_end; int oq_count, oq_count_end, oq_fresh_end; unsigned slot;   // the state at the split; what the second recorder leaves (for the queue's next submission)
+    uint64_t rep_a[1024]; uint8_t rep_k[1024]; int nrep;   // the first half's report addresses and kinds (render conditions)
+    int r1_done, recorded, abort_, direct, nheld; pop *r1_post; int r1_npost; VkCommandBuffer held[NCHUNK + 1];
+    int commit, has_sig, done; uint64_t reserved, signal, result;
+    uint64_t n_split, n_tried, n_abort, t_rec2, t_wait1, t_walk, d_first, d_all, stop; int walked, walk_ok;
+    uint64_t tr[10];   // DM_VK_SPLIT_TRACE: the steps' times (ns)
+} R2 = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+static int r2_active(void) { return !vka_rc() && __atomic_load_n(&R2.active, __ATOMIC_ACQUIRE); }
+static int r2_first_half_report(uint64_t a, uint32_t *kind) {
+    if (!vka_rc() || !R2.active) return 0;
+    for (int i = 0; i < R2.nrep; i++) if (R2.rep_a[i] == a) { *kind = R2.rep_k[i]; return 1; }
+    return 0;
+}
+void r2_part(VkCommandBuffer cb) {   // (part_submit on the second recorder's encoder thread: the part is ended)
+    pthread_mutex_lock(&R2.mu);
+    if (!R2.direct && R2.nheld < NCHUNK + 1) R2.held[R2.nheld++] = cb;
+    else if (!R2.abort_) { VkResult r = vka_submit(cb, 0, 0, NULL, NULL, NULL, VK_NULL_HANDLE); if (r) VRED_ONCE("second recorder: a part's submission: %d", r); }
+    pthread_mutex_unlock(&R2.mu);
+}
+static int spl_rep_kind(uint64_t a, uint32_t *k) { for (int i = 0; i < R2.nrep; i++) if (R2.rep_a[i] == a) { *k = R2.rep_k[i]; return 1; } return 0; }
+static int spl_known(uint64_t a, uint64_t *v) {   // rc_known as one thread would answer at this record: a report made earlier in the walk is pending
+    uint32_t k;
+    if (DM_GAME_RENDER_COND && spl_rep_kind(a, &k)) { if (k != RCK_TS) return 0; *v = 0; return 1; }
+    return rc_known(a, v);
+}
+// exec's state steps for one record (the state walk to the split): what exec hands to vka_state_op and keeps in S, nothing recorded
+static void spl_state(qstate *q, uint32_t op, const void *a) {
+    switch (op) {
+    case OP_SET_RT: { p_set_rt srt = *(const p_set_rt *)a; rt_own_all(&srt); q->rt = srt; q->has_rt = 1; break; }
+    case OP_SCISSOR: q->sc = *(const p_scissor *)a; q->has_sc = 1; break;
+    case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) q->copy_img_stride = cs->stride; else q->copy_stride = cs->stride; break; }
+    case OP_RENDER_COND: { const p_render_cond *rc = a;
+        if (rc->mode >= 2) { q->rc_skip = rc->mode == 3; break; }
+        uint64_t x = 0, y = 0; int known = spl_known(rc->addr, &x) && spl_known(rc->addr + 16, &y);
+        q->rc_skip = known && (rc->mode ? x == y : x != y) && !VKA_ENV("DM_VK_RC_NOSKIP", 0); break; }
+    case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED && oq_on()) R2.oq_count = 1; break; }
+    case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8);
+        if (ad && R2.nrep < 1024) { R2.rep_a[R2.nrep] = ad; R2.rep_k[R2.nrep++] = (uint8_t)(t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? RCK_TS : t == NVN_COUNTER_TYPE_SAMPLES_PASSED && R2.oq_count ? RCK_OQ : RCK_CONST); }
+        break; }
+    case OP_END: case OP_BEGIN: case OP_JUMP: case OP_CALL: case OP_SIGNAL_EVENT: case OP_FENCE_SYNC: case OP_WAIT_EVENT: case OP_WAIT_SYNC: case OP_UPDATE_UB:
+    case OP_DRAW: case OP_DRAW_IDX: case OP_BARRIER: case OP_CLEAR_COLOR: case OP_CLEAR_DS: break;
+    default: vka_state_op(&q->d, op, a); break;
+    }
+}
+// The state walk: exec's order of records (lists called and jumped to followed), state steps up to record ordinal stop; where it lies (handle, record, return points)
+static int spl_to(const uint8_t *const *h, int nh, uint64_t stop) {
+    uint64_t recs = 0;
+    for (int hi = 0; hi < nh; hi++) {
+        const uint8_t *p = h[hi], *ret[17]; int nret = 0;
+        for (uint32_t guard = 0; p && guard < 4000000; guard++) {
+            op_hdr hd; memcpy(&hd, p, sizeof hd); const uint8_t *a = p + 8;
+            if (hd.op == OP_END) { if (!nret) break; p = ret[--nret]; continue; }
+            if (hd.op == OP_JUMP) { memcpy(&p, a, 8); continue; }
+            if (hd.op == OP_CALL) { if (nret == 17) return 0; ret[nret++] = p + hd.size; memcpy(&p, a, 8); continue; }
+            if (hd.size < 8) return 0;
+            if (recs == stop) { R2.hs = hi; R2.p = p; R2.nret = nret; memcpy(R2.ret, ret, sizeof(ret[0]) * (size_t)nret); return 1; }
+            spl_state(&R2.s2, hd.op, a);
+            recs++; p += hd.size;
+        }
+    }
+    return 0;
+}
+static void *r2_main(void *arg);
+void vka_rp_split_stats(char *b, size_t n, double frames);
+// The replay thread, after vka_rp_sub_begin and before the first handle (vka_worker.c qs_run_cb): 1 = the submission is split (the replay thread stops at the split, exec returns 2)
+// One walk (exec's order): the draws, the SET_RT records (candidate splits: record ordinal and draws before), the last record that rules a split before it out (a wait,
+// transform feedback, DLSS). The split is the candidate nearest pct % of the draws with that record before it and at least 50 draws after
+static int spl_find(const uint8_t *const *h, int nh, int pct, uint64_t min_draws, uint64_t *rec, uint64_t *before, uint64_t *total) {
+    enum { NC = 2048 }; static uint64_t cr[NC], cd[NC]; int nc = 0; uint64_t d = 0, recs = 0, last_block = 0; int blocked = 0;
+    for (int hi = 0; hi < nh; hi++) {
+        const uint8_t *p = h[hi], *ret[17]; int nret = 0;
+        for (uint32_t guard = 0; p && guard < 4000000; guard++) {
+            op_hdr hd; memcpy(&hd, p, sizeof hd); const uint8_t *a = p + 8;
+            if (hd.op == OP_END) { if (!nret) break; p = ret[--nret]; continue; }
+            if (hd.op == OP_JUMP) { memcpy(&p, a, 8); continue; }
+            if (hd.op == OP_CALL) { if (nret == 17) return 0; ret[nret++] = p + hd.size; memcpy(&p, a, 8); continue; }
+            if (hd.size < 8) return 0;
+            if (hd.op == OP_SET_RT && nc < NC) { cr[nc] = recs; cd[nc++] = d; }
+            else if (hd.op == OP_DRAW || hd.op == OP_DRAW_IDX) d++;
+            else if (hd.op == OP_WAIT_EVENT || hd.op == OP_WAIT_SYNC || hd.op == OP_TF_BIND || hd.op == OP_TF_STATE || hd.op == OP_DLSS) { last_block = recs; blocked = 1; }
+            recs++; p += hd.size;
+        }
+    }
+    *total = d;
+    if (d < min_draws) return 0;
+    uint64_t want = d * (uint64_t)pct / 100; int best = -1;
+    for (int i = 0; i < nc; i++) {
+        if ((blocked && cr[i] <= last_block) || cd[i] < 50 || d - cd[i] < 50) continue;
+        if (best < 0 || (cd[i] > want ? cd[i] - want : want - cd[i]) < (cd[best] > want ? cd[best] - want : want - cd[best])) best = i;
+    }
+    if (best < 0) return 0;
+    *rec = cr[best]; *before = cd[best];
+    return 1;
+}
+// The replay thread, after vka_rp_sub_begin and before the first handle (vka_worker.c qs_run_cb): 1 = the submission is split (the replay thread stops at the split,
+// exec returns 2). Only the choice is made here (one walk); the state walk to the split is the second recorder's (r2_run), while this thread records the first half
+int vka_rp_split_try(const uint8_t *const *h, int nh) {
+    if (VKA_NREC < 2 || VKA_ENV("DM_VK_REC_THREADS", 1) < 2 || nh <= 0 || !g_cb || vka_hung() || vka_rc() || R2.active || !vka_enc_on()) return 0;
+    int pct = VKA_ENV("DM_VK_SPLIT_PCT", 50); if (pct < 10) pct = 10; if (pct > 90) pct = 90;
+    uint64_t rec = 0, before = 0, total = 0;
+    int ok = spl_find(h, nh, pct, (uint64_t)VKA_ENV("DM_VK_SPLIT_MIN", 1000), &rec, &before, &total);
+    if (total < (uint64_t)VKA_ENV("DM_VK_SPLIT_MIN", 1000)) return 0;
+    R2.n_tried++;
+    { static uint64_t f0; if (!f0) f0 = g_frame; if (g_frame - f0 >= 300) { char b[400]; vka_rp_split_stats(b, sizeof b, (double)(g_frame - f0)); if (b[0]) VLOG("second recorder over %llu frames: %s", (unsigned long long)(g_frame - f0), b); f0 = g_frame; } }
+    if (!ok) return 0;
+    if (!R2.up) {
+        if (pthread_create(&R2.th, NULL, r2_main, NULL)) { R2.up = -1; VRED("second recorder: no thread: one thread records"); }
+        else R2.up = 1;
+    }
+    if (R2.up < 0) return 0;
+    pthread_mutex_lock(&R2.mu);
+    R2.s2 = S; R2.oq_count = g_oq_count; R2.nrep = 0; R2.stop = rec; R2.walked = 0; R2.walk_ok = 0;
+    R2.h = (const uint8_t **)h; R2.nh = nh; R2.slot = (g_slot_i - 1) % NSLOT;
+    R2.r1_done = R2.recorded = R2.abort_ = R2.direct = R2.nheld = R2.commit = R2.done = 0; R2.r1_post = NULL; R2.r1_npost = 0;
+    __atomic_store_n(&R2.active, 1, __ATOMIC_RELEASE); R2.job = 1; R2.n_split++; R2.d_first += before; R2.d_all += total;
+    pthread_cond_broadcast(&R2.cv);
+    pthread_mutex_unlock(&R2.mu);
+    g_xstop = rec; R2.tr[0] = now_ns();
+    return 1;
+}
+// The replay thread at the split: 1 = stop there (the second recorder's state walk reached it), 0 = go on and record the rest itself (the walk did not: the second recorder drops its half)
+int r2_walk_ok(void) {
+    pthread_mutex_lock(&R2.mu);
+    while (!R2.walked) pthread_cond_wait(&R2.cv, &R2.mu);
+    int ok = R2.walk_ok;
+    pthread_mutex_unlock(&R2.mu);
+    if (!ok) VRED_ONCE("second recorder: the state walk did not reach the split: the replay thread records the submission");
+    return ok;
+}
+// The replay thread reached the split (vka_rp_exec_pk): its last part goes to the queue, its completion effects to the second recorder
+void r1_split_stop(void) {
+    if (!g_cb) return;
+    R2.tr[3] = now_ns();
+    vka_disp_settle(g_cb); vka_rp_end(); vka_ub_flush();
+    if (g_oq_count && (g_oq_head > g_oq_seg0 || g_oq_fresh || g_oq_lost)) {   // the segment open at the split: counted, no address (the second recorder's next report writes the sum)
+        oq_close(); vka_draw_run_break();
+        post((pop){5, (uint32_t)g_oq_fresh, g_oq_lost, NVN_COUNTER_TYPE_SAMPLES_PASSED, 0, g_oq_seg0, g_oq_head});
+        g_oq_seg0 = g_oq_head; g_oq_fresh = 0; g_oq_lost = 0;
+    }
+    unsigned k = (g_slot_i - 1) % NSLOT; uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1;
+    part_arg pe = {g_cb, ts ? k * QPS + 2 * (part - 1) + 1 : UINT32_MAX, gate_take()};
+    vka_gbar_settle(g_cb); vka_up_flush(); vka_up_throttle(); vka_tex_gw_part();
+    if (!vka_enc_call(part_submit, &pe, sizeof pe)) part_submit(&pe);
+    vka_enc_stop();   // the part is on the queue
+    R2.tr[4] = now_ns();
+    pthread_mutex_lock(&R2.mu);
+    if (g_npost) { R2.r1_post = malloc((size_t)g_npost * sizeof(pop)); if (R2.r1_post) { memcpy(R2.r1_post, g_post, (size_t)g_npost * sizeof(pop)); R2.r1_npost = g_npost; } }
+    g_npost = 0; R2.r1_done = 1; pthread_cond_broadcast(&R2.cv);
+    pthread_mutex_unlock(&R2.mu);
+    g_cb = VK_NULL_HANDLE;
+}
+static uint64_t r2_commit(uint64_t reserved, int has_sig, uint64_t signal) {   // the replay thread's commit of a split submission: made by the second recorder
+    pthread_mutex_lock(&R2.mu);
+    if (!R2.r1_done) {   // the replay thread did not stop at the split (exec's records were not the walk's): it recorded all of it; the second recorder's half is dropped
+        R2.abort_ = 1; pthread_cond_broadcast(&R2.cv);
+        while (!R2.done) pthread_cond_wait(&R2.cv, &R2.mu);
+        R2.n_abort++; __atomic_store_n(&R2.active, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&R2.mu);
+        VRED_ONCE("second recorder: the replay thread passed the split: its half was dropped, one thread recorded the submission");
+        g_xstop = UINT64_MAX;
+        uint64_t t0 = now_ns(), f = sub_commit(reserved, has_sig, signal); g_t_commit += now_ns() - t0; return f;
+    }
+    uint64_t t0 = now_ns(); R2.tr[5] = t0;
+    R2.reserved = reserved; R2.has_sig = has_sig; R2.signal = signal; R2.commit = 1; pthread_cond_broadcast(&R2.cv);
+    while (!R2.done) pthread_cond_wait(&R2.cv, &R2.mu);
+    uint64_t f = R2.result;
+    S = R2.s_end; g_oq_count = R2.oq_count_end; g_oq_fresh = R2.oq_fresh_end;   // the queue's state goes on from the second recorder's end
+    __atomic_store_n(&R2.active, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&R2.mu);
+    R2.t_wait1 += now_ns() - t0; g_t_commit += now_ns() - t0; g_xstop = UINT64_MAX;
+    return f;
+}
+static void r2_run(void) {
+    unsigned k = R2.slot;
+    if (VKA_ENV("DM_VK_SPLIT_SERIAL", 0)) {   // DM_VK_SPLIT_SERIAL=1 (live, a test): the second half recorded once the first is, not at the same time (a race against a fault in the hand-over)
+        pthread_mutex_lock(&R2.mu); while (!R2.r1_done && !R2.abort_) pthread_cond_wait(&R2.cv, &R2.mu); pthread_mutex_unlock(&R2.mu);
+    }
+    uint64_t t0 = now_ns();
+    {   // the state walk to the split (the replay thread records the first half meanwhile, and waits for this answer at the split: r2_walk_ok)
+        int ok = spl_to((const uint8_t *const *)R2.h, R2.nh, R2.stop);
+        pthread_mutex_lock(&R2.mu); R2.walk_ok = ok; R2.walked = 1; R2.t_walk += now_ns() - t0; R2.tr[1] = now_ns(); pthread_cond_broadcast(&R2.cv); pthread_mutex_unlock(&R2.mu);
+        if (!ok) {   // the replay thread records it all: this half is dropped at its commit (r2_commit sees no stop)
+            pthread_mutex_lock(&R2.mu); R2.recorded = 1; while (!R2.abort_) pthread_cond_wait(&R2.cv, &R2.mu); R2.done = 1; pthread_cond_broadcast(&R2.cv); pthread_mutex_unlock(&R2.mu);
+            return;
+        }
+    }
+    S = R2.s2;
+    g_cb = g_r2cb[k];
+    vk.vkResetCommandBuffer(g_cb, 0);
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    vk.vkBeginCommandBuffer(g_cb, &bi);
+    vka_gbar_cb(g_cb);
+    vka_enc_start(g_cb, 0);
+    vka_barrier(g_cb);   // the first half's work runs before on the queue: everything it wrote, for this half
+    vka_draw_sub_begin(g_cb, k);
+    g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 150); g_nx = 0; g_chunk_d0 = g_rdraws; g_xrec = 0; g_xstop = UINT64_MAX; g_npost = 0; g_gate_next = 0;
+    oq_on(); g_oq_count = R2.oq_count; g_oq_fresh = 0; g_oq_open = 0; g_oq_lost = 0; g_oq_seg0 = g_oq_head;
+    // from the split: the rest of its list, each caller's rest (vka_rp_resume's order), then the later handles
+    g_nxret = R2.nret; memcpy(g_xret, R2.ret, sizeof(R2.ret[0]) * (size_t)R2.nret);
+    exec(R2.p, R2.nret);
+    for (int i = R2.nret - 1; i >= 0; i--) { g_nxret = i; exec(R2.ret[i], i); }
+    for (int hi = R2.hs + 1; hi < R2.nh; hi++) { g_nxret = 0; exec(R2.h[hi], 0); }
+    g_nxret = 0;
+    if (g_oq_count && (g_oq_head > g_oq_seg0 || g_oq_fresh || g_oq_lost)) {   // its open segment: counted into the running count, the next submission's reports go on from it
+        oq_close(); vka_draw_run_break();
+        post((pop){5, (uint32_t)g_oq_fresh, g_oq_lost, NVN_COUNTER_TYPE_SAMPLES_PASSED, 0, g_oq_seg0, g_oq_head});
+        g_oq_seg0 = g_oq_head; g_oq_fresh = 0; g_oq_lost = 0;
+    }
+    R2.t_rec2 += now_ns() - t0;
+    pthread_mutex_lock(&R2.mu);
+    R2.tr[2] = now_ns(); R2.recorded = 1; pthread_cond_broadcast(&R2.cv);
+    while (!R2.r1_done && !R2.abort_) pthread_cond_wait(&R2.cv, &R2.mu);
+    if (R2.abort_) {
+        pthread_mutex_unlock(&R2.mu);
+        vka_disp_settle(g_cb); vka_rp_end(); vka_ub_flush(); vka_enc_stop(); vk.vkEndCommandBuffer(g_cb);
+        pthread_mutex_lock(&R2.mu);
+        g_npost = 0; R2.nheld = 0; g_cb = VK_NULL_HANDLE; R2.done = 1; pthread_cond_broadcast(&R2.cv); pthread_mutex_unlock(&R2.mu);
+        return;
+    }
+    // the first recorder's completion effects ahead of this one's
+    if (R2.r1_npost) {
+        pop *all = malloc((size_t)(R2.r1_npost + g_npost) * sizeof(pop));
+        if (all) { memcpy(all, R2.r1_post, (size_t)R2.r1_npost * sizeof(pop)); if (g_npost) memcpy(all + R2.r1_npost, g_post, (size_t)g_npost * sizeof(pop)); free(g_post); g_post = all; g_npost += R2.r1_npost; g_postcap = g_npost; }
+        free(R2.r1_post); R2.r1_post = NULL; R2.r1_npost = 0;
+    }
+    for (int i = 0; i < R2.nheld; i++) { VkResult r = vka_submit(R2.held[i], 0, 0, NULL, NULL, NULL, VK_NULL_HANDLE); if (r) VRED_ONCE("second recorder: a held part's submission: %d", r); }
+    R2.nheld = 0; R2.direct = 1; R2.tr[6] = now_ns();
+    while (!R2.commit) pthread_cond_wait(&R2.cv, &R2.mu);
+    pthread_mutex_unlock(&R2.mu);
+    R2.tr[7] = now_ns();
+    uint64_t f = sub_commit(R2.reserved, R2.has_sig, R2.signal);
+    R2.tr[8] = now_ns();
+    {   static int left = -1, last_env; int e = VKA_ENV("DM_VK_SPLIT_TRACE", 0); if (e != last_env) { last_env = e; left = e; }
+        if (left > 0) { left--; const uint64_t *t = R2.tr; double z = t[0] / 1e6;
+            VLOG("split trace frame %llu (ms after the split was chosen): r2 walk done %.2f, r2 recorded %.2f, r1 at split %.2f, r1 last part queued %.2f, r1 commit %.2f, r2 held parts queued %.2f, r2 commit start %.2f, end %.2f",
+                 (unsigned long long)g_frame, t[1] / 1e6 - z, t[2] / 1e6 - z, t[3] / 1e6 - z, t[4] / 1e6 - z, t[5] / 1e6 - z, t[6] / 1e6 - z, t[7] / 1e6 - z, t[8] / 1e6 - z); } }
+    pthread_mutex_lock(&R2.mu);
+    R2.s_end = S; R2.oq_count_end = g_oq_count; R2.oq_fresh_end = g_oq_fresh;
+    R2.result = f; R2.done = 1; pthread_cond_broadcast(&R2.cv);
+    pthread_mutex_unlock(&R2.mu);
+}
+static void *r2_main(void *arg) {
+    (void)arg;
+    __atomic_store_n(&vka_rc_tp[0], __builtin_thread_pointer(), __ATOMIC_RELEASE);   // this thread is recorder 1 (vka.h vka_rc)
+    pthread_setname_np(pthread_self(), "vk-replay2");
+    vka_perf_thread(0); replay_nice();
+    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = V.qf};
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = NSLOT};
+    int ok = !vk.vkCreateCommandPool(V.dev, &pi, NULL, &g_r2pool) && ((ai.commandPool = g_r2pool), !vk.vkAllocateCommandBuffers(V.dev, &ai, g_r2cb));
+    if (!ok) VRED("second recorder: no command pool");
+    VLOG("second recorder: up (DM_VK_REC_THREADS=2: submissions of %d+ draws recorded by two threads from a split at %d %% of their draws)", VKA_ENV("DM_VK_SPLIT_MIN", 1000), VKA_ENV("DM_VK_SPLIT_PCT", 50));
+    for (;;) {
+        pthread_mutex_lock(&R2.mu);
+        while (!R2.job) pthread_cond_wait(&R2.cv, &R2.mu);
+        R2.job = 0;
+        if (!ok) { R2.abort_ = 1; R2.recorded = 1; pthread_cond_broadcast(&R2.cv); }
+        pthread_mutex_unlock(&R2.mu);
+        if (ok) r2_run();
+        else { pthread_mutex_lock(&R2.mu); while (!R2.abort_) pthread_cond_wait(&R2.cv, &R2.mu); R2.done = 1; pthread_cond_broadcast(&R2.cv); pthread_mutex_unlock(&R2.mu); }
+    }
+    return NULL;
+}
+void vka_rp_split_stats(char *b, size_t n, double frames) {   // split submissions per frame, the second recorder's time, the replay thread's wait for it at the commit
+    static uint64_t s0, t0, a0, r0, w0;
+    if (frames <= 0 || R2.n_tried == t0) { if (n) b[0] = 0; s0 = R2.n_split; t0 = R2.n_tried; a0 = R2.n_abort; r0 = R2.t_rec2; w0 = R2.t_wait1; return; }
+    static uint64_t k0, f0, dd0;
+    snprintf(b, n, "split submissions %.1f a frame (%.1f tried, %.1f dropped), the first half %.0f %% of the draws, the second recorder %.1f ms a frame (its state walk %.1f), the replay thread waited for it %.1f ms",
+             (R2.n_split - s0) / frames, (R2.n_tried - t0) / frames, (R2.n_abort - a0) / frames, R2.d_all > dd0 ? 100.0 * (double)(R2.d_first - f0) / (double)(R2.d_all - dd0) : 0.0,
+             (R2.t_rec2 - r0) / 1e6 / frames, (R2.t_walk - k0) / 1e6 / frames, (R2.t_wait1 - w0) / 1e6 / frames);
+    k0 = R2.t_walk; f0 = R2.d_first; dd0 = R2.d_all;
+    s0 = R2.n_split; t0 = R2.n_tried; a0 = R2.n_abort; r0 = R2.t_rec2; w0 = R2.t_wait1;
 }
 #endif

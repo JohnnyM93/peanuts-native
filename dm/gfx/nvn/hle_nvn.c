@@ -513,15 +513,34 @@ static void shp_del(const pool_t *o) {   // nvnMemoryPoolFinalize
     pthread_mutex_unlock(&g_shp_mu);
 }
 // The shader-code pool over [a, a+n) (n 0: one byte), its range in *lo, *hi: 1 = one. Without a lock: the sequence count says whether a writer changed the table meanwhile
+// PEANUTS: each thread remembers answers: the pool a range hit, or the gap between two pools it fell in, each with the table's sequence count then. While the count is the
+// same (no Initialize or Finalize of a shader-code pool since) a range inside that pool or gap has the same answer, without the search. The search over the sorted table was
+// most of shp_use, a host hot spot on the game's threads (LEGO Horizon Adventures on the tablet: about 6 % of a core, from the uniform buffer, vertex buffer and draw
+// records; about 550,000 lookups a second on one thread, over some 415 pools). 64 answers, one slot per 64 KB of address (direct-mapped), measured on the tablet's profile
+// against the others: one answer 1,422 samples, four (round robin) 1,193, 16 all checked 1,571 (84 % remembered, but the checks cost more than the searches they saved),
+// 64 by address 826; the search alone 1,703
+enum { SHP_TCACHE = 64 };
+static __thread struct { uint64_t lo, hi; uint32_t seq, hit; } t_shp[SHP_TCACHE];   // (zeroed: lo = hi = 0 holds no range)
 static int shp_find(uint64_t a, uint64_t n, uint64_t *lo, uint64_t *hi) {
     uint64_t e = a + (n ? n : 1); if (e < a) e = UINT64_MAX;
+    { uint32_t s = atomic_load_explicit(&g_shp_seq, memory_order_acquire);   // PEANUTS: the remembered answer for a's slot (above)
+      const typeof(t_shp[0]) *m = &t_shp[(a >> 16) & (SHP_TCACHE - 1)];
+      if (m->seq == s && a >= m->lo && e <= m->hi) { if (m->hit) { *lo = m->lo; *hi = m->hi; } return (int)m->hit; } }
     for (;;) {
         uint32_t s = atomic_load_explicit(&g_shp_seq, memory_order_acquire);
         if (s & 1) { sched_yield(); continue; }
         int c = atomic_load_explicit(&g_shp_n, memory_order_relaxed), i = shp_lower(e, c) - 1, hit = 0; uint64_t l = 0, h = 0;   // the last pool starting before e (pools do not overlap)
         if (i >= 0) { l = atomic_load_explicit(&g_shp_lo[i], memory_order_relaxed); h = atomic_load_explicit(&g_shp_hi[i], memory_order_relaxed); hit = h > a; }
+        uint64_t nx = i + 1 < c ? atomic_load_explicit(&g_shp_lo[i + 1], memory_order_relaxed) : UINT64_MAX;   // PEANUTS: where the next pool starts (the gap's end)
         atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&g_shp_seq, memory_order_relaxed) == s) { if (hit) { *lo = l; *hi = h; } return hit; }
+        if (atomic_load_explicit(&g_shp_seq, memory_order_relaxed) == s) {
+            // PEANUTS: remembered: a hit, for ranges inside [l, h) (the next pool starts at h or later, so it stays the last one before their end); a miss, for ranges inside
+            // the gap from the pool before (its end, h <= a, or 0) to the next one's start (nx >= e)
+            typeof(t_shp[0]) *m = &t_shp[(a >> 16) & (SHP_TCACHE - 1)];   // (a's slot: the answer there before is replaced)
+            if (hit) { m->lo = l; m->hi = h; } else { m->lo = i >= 0 ? h : 0; m->hi = nx; }
+            m->hit = (uint32_t)hit; m->seq = s;
+            if (hit) { *lo = l; *hi = h; } return hit;
+        }
     }
 }
 // Whether [a, a+n) lies in one live shader-code pool (the host reads program code there on the CPU: keys_hash, vka_shader.c shdump)
@@ -538,6 +557,10 @@ static int shp_use(int k, uint64_t a, uint64_t n, uint64_t *plo, uint64_t *pn) {
     if (a < lo) { n = n ? n - (lo - a) : 0; a = lo; }   // (a range from before the pool: its part in the pool)
     uint64_t len = n && a + n <= hi ? n : hi - a;
     int data = k != SHK_ADDR && k != SHK_BUFOBJ, first = 0; shp_info inf = {0};
+    // PEANUTS: the counts, kinds and bytes below are read only by the log (the first-use line here, shp_report's summary; data, nuse and buse by nothing): without
+    // DM_VK_SHPOOL_LOG the global lock is skipped. Every game thread took it at each uniform buffer, texture and vertex buffer bound in a shader-code pool: on the tablet's
+    // profile of LEGO Horizon Adventures, shp_use was a third of the host's time on the game's threads
+    if (!g_shp_log) { if (plo) { *plo = a; *pn = len; } return data ? 2 : 1; }
     pthread_mutex_lock(&g_shp_mu);
     int c = atomic_load_explicit(&g_shp_n, memory_order_relaxed), i = shp_lower(lo, c);
     if (i < c && atomic_load_explicit(&g_shp_lo[i], memory_order_relaxed) == lo) {
@@ -732,12 +755,24 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
     return 1;
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_release(&g_tpt, tp); }   // its range is free for a later pool (nvn_dpool.h)
+// PEANUTS: a registration of an object that is no initialized texture (no TEX magic) is logged with the game's call site and the object's start (Rhythm Heaven Groove:
+// textures of impossible sizes reach the replay; which path hands them over). Registered as before
+static void reg_check(const NVNtexture *t, int id, int img, uint64_t ra) {
+    if (!t || ((const tex_t *)t)->magic == MAGIC('T', 'E', 'X', 0)) return;
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) >= 16) return;
+    module_t *m = module_of((void *)ra); const uint64_t *q = (const uint64_t *)t;
+    LOG("[RED] %s ID %d: the object %p is no initialized texture (magic %#x), call site %s+%#llx, object start %llx %llx %llx %llx %llx %llx", img ? "RegisterImage" : "RegisterTexture", id,
+        (const void *)t, ((const tex_t *)t)->magic, m ? m->name : "?", m ? (unsigned long long)(ra - (uint64_t)m->base) : (unsigned long long)ra,
+        (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5]);
+}
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
+    reg_check(t, id, 0, (uint64_t)__builtin_return_address(0));   // PEANUTS: (above)
     int hid = texpool_reg_id(tp, id); if (hid >= 0) mtl_reg_tex(hid, (const tex_t *)t, (const view_t *)v);   // PEANUTS: texpool_reg_id
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
+    reg_check(t, id, 1, (uint64_t)__builtin_return_address(0));   // PEANUTS: (reg_check)
     int hid = texpool_reg_id(tp, id); if (hid >= 0) mtl_reg_image(hid, (const tex_t *)t, (const view_t *)v);   // PEANUTS: texpool_reg_id
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
@@ -1609,7 +1644,9 @@ static void *rec(NVNcommandBuffer *c, uint32_t op, size_t payload) {
 // while there are usually only 1–2 in practice), and the empty tail took 40–50% of the command bytes per frame; the advanced stats page of the level 88 sorceress recorded 12.5 MB per frame, using up the game's own command memory pool (about 105 segments x 128 KB per frame)
 #define RECN(c, OP, T, ARR, N) ((T *)rec((c), (OP), offsetof(T, ARR) + sizeof(((T *)0)->ARR[0]) * (size_t)(N)))
 // Draws carry the indirect / multi-draw fields (ind onwards) only when they use them: a plain indexed draw record is 0x28 bytes instead of 0x40 (nvn_obj.h draw_rec)
-static void rec_draw(NVNcommandBuffer *c, p_draw d) { shp_bind(SHK_IND, d.ind, 16); shp_bind(SHK_IND, d.mdi_cnt, 4); size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw, ind); memcpy(rec(c, OP_DRAW, n), &d, n); }
+// PEANUTS: whether the game has recorded a mesh draw yet (vka_exec.c memu_before_draw: no look-ahead for mesh draws before one exists)
+static _Atomic int g_mesh_recorded; int nvn_mesh_recorded(void) { return atomic_load_explicit(&g_mesh_recorded, memory_order_acquire); }
+static void rec_draw(NVNcommandBuffer *c, p_draw d) { if (d.prim == NVN_PRIM_MESH && !atomic_load_explicit(&g_mesh_recorded, memory_order_relaxed)) atomic_store_explicit(&g_mesh_recorded, 1, memory_order_release); shp_bind(SHK_IND, d.ind, 16); shp_bind(SHK_IND, d.mdi_cnt, 4); size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw, ind); memcpy(rec(c, OP_DRAW, n), &d, n); }
 static void rec_draw_idx(NVNcommandBuffer *c, p_draw_idx d) {
     shp_bind(SHK_IBUF, d.ibuf, d.ind || d.count <= 0 ? 0 : (uint64_t)d.count << (d.itype == 0 ? 0 : d.itype == 1 ? 1 : 2)); shp_bind(SHK_IND, d.ind, 20); shp_bind(SHK_IND, d.mdi_cnt, 4);
     size_t n = d.ind || d.mdi_cnt ? sizeof d : offsetof(p_draw_idx, ind); memcpy(rec(c, OP_DRAW_IDX, n), &d, n); }
@@ -2217,7 +2254,13 @@ static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y
 // then render-target traffic per frame (attachment load / store bytes, passes that load and store everything, stores saved by DM_NVN_UNWRITTEN_DC) and guest-thread CPU by Switch priority
 static void power_line(uint64_t frame) {
 #if !PLAT_APPLE
-    (void)frame;   // task_power_info has no Android counterpart yet (android/PORTING.md)
+    // PEANUTS: Android has no task_power_info; the guest threads' CPU time and yields are logged instead, at the same cadence, to tell the game's own CPU work from the
+    // host's (LEGO Horizon Adventures heats the tablet with the GPU busy 7 of 22 ms and the replay's CPU time cut by a third making no difference)
+    static uint64_t pt; uint64_t t = now_ns();
+    if (pt) { char tc[400], yt[192]; double sec = (t - pt) / 1e9; dm_thread_cpu(tc, sizeof tc, sec > 0 ? sec : 1); dm_yield_top(yt, sizeof yt);
+              LOG("[nvn] guest threads up to frame %llu (%.1f s): CPU %s; yielded most: %s", (unsigned long long)frame, sec, tc, yt); }
+    else { char tc[400], yt[192]; dm_thread_cpu(tc, sizeof tc, 1); dm_yield_top(yt, sizeof yt); }   // the first call only takes the baselines
+    pt = t;
 #else
     static uint64_t pt, pe, pcpu, pp, piw, ppw, pg, pf, pld, pst, pfu, pudc; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     task_power_info_v2_data_t pw; mach_msg_type_number_t n = TASK_POWER_INFO_V2_COUNT;

@@ -231,8 +231,10 @@ static char g_cap_where[96]; static const uint8_t *g_cap_where_base, *g_cap_orig
 #define CAP_WHERE(base, ...) (snprintf(g_cap_where, sizeof g_cap_where, __VA_ARGS__), g_cap_where_base = (const uint8_t *)(base))
 
 static int nvn_cap_enabled(void) {
-    if (g_cap_frame >= 0) return (g_cap_frame > 0 || g_cap_at_s > 0) && !g_cap_done;
-    g_cap_frame = 0;
+    // PEANUTS: read again when ctl.txt sets an env line (vka_env_gen), so a capture can be asked for live in a running game: `env DM_NVN_CAPTURE=@<seconds>:1:<path>`
+    static uint32_t gen_seen = UINT32_MAX; uint32_t gen = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+    if (g_cap_frame >= 0 && (gen == gen_seen || g_cap_done)) return (g_cap_frame > 0 || g_cap_at_s > 0) && !g_cap_done;
+    gen_seen = gen; g_cap_frame = 0;
     const char *e = getenv("DM_NVN_CAPTURE"); int f = 0, n = 0, used = 0; double s = 0;
     if (!e || !*e) return 0;
     if (e[0] == '@') { if (sscanf(e + 1, "%lf:%d:%n", &s, &n, &used) >= 2 && used && s > 0) used++; else used = 0; }

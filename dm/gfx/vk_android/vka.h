@@ -76,6 +76,26 @@ static inline double vka_env_c(vka_envc *c, const char *key, double def) {
 }
 #define VKA_ENVF(key, def) ({ static vka_envc c_; vka_env_c(&c_, key, def); })
 #define VKA_ENV(key, def) ((int)VKA_ENVF(key, def))
+// PEANUTS: recorder contexts (plan: one submission recorded by more than one thread). The state that belongs to one recording (the draw being translated, its working
+// tables, the open pass, the recording's memos) is kept once per recorder: VKA_RC_DECL turns a file's static `T name...;` into `T name_rc[VKA_NREC]...;` and name into
+// the calling thread's copy, so the code that uses it does not change. With one recorder vka_rc() is the constant 0 and the code is what it was. Shared state (device
+// objects, caches under a lock, statistics read by other threads) stays as it was
+// PEANUTS: 1 (compiled): a second recorder (DM_VK_REC_THREADS=2, vka_exec.c "The second recorder") was slower on the Lenovo tablet in every setting measured (heat;
+// docs in the work notes, 2026-12-02); with 1 every recorder lookup is the constant 0 and the per-recorder state is one copy, as before. Set 2 to build it again
+#define VKA_NREC 1
+extern void *vka_rc_tp[2];   // the second recorder's thread and its encoder thread (vka_exec.c "The second recorder", vka_enc.c): their thread pointers
+// const: a thread's answer never changes (the two pointers are set once, by those threads, before they touch recorder state; any other thread is 0 before and after),
+// so the compiler computes it once per function instead of at every access (as atomic loads it ran at each one: ~20 % of the replay thread's time)
+__attribute__((const)) static inline unsigned vka_rc(void) {   // the recorder this thread is: 1 for the second recorder and its encoder thread, else 0
+#if VKA_NREC > 1
+    void *tp = __builtin_thread_pointer();
+    return tp == vka_rc_tp[0] || tp == vka_rc_tp[1];
+#else
+    return 0;
+#endif
+}
+#define VKA_RC(name) (name##_rc[vka_rc()])
+#define VKA_RC_ALL(...) {[0 ... VKA_NREC - 1] = __VA_ARGS__}   // an initializer for every recorder's copy
 int vka_env_str(const char *key, char *out, size_t n);   // a string switch as live control sees it (1 = set); not cached: for switches read rarely
 void vka_floor_span(uint64_t frame, uint64_t ns);   // vka_exec.c: a submission of frame ended ns after the frame began (the adaptive floor)
 void vka_floor_stats(char *b, size_t n);
@@ -188,6 +208,7 @@ void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *ops, int 
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns);
 int vka_worker_cpu_wait(uint64_t fence);    // vka_worker.c: a CPU thread is about to block on fence (parked queues and gates that hold it back go on once the worker is stuck)
 void vka_worker_cpu_wait_end(int was);      // ... and is no longer blocked (was: what vka_worker_cpu_wait returned)
+uint64_t vka_worker_cpu_waits(void);   // PEANUTS: CPU waits that blocked so far (counted)
 uint64_t vka_worker_cpu_blocked(void);       // the highest fence CPU threads block on now (0: none)
 // The GPU-wait trace (vka_worker.c, DM_VK_QS_TRACE): the last events of the queue scheduler and the submissions, printed when a GPU hang is declared
 enum { QT_SUB = 1, QT_PARK, QT_PASS, QT_RELEASE, QT_GATE, QT_FORCE, QT_SIGNAL, QT_COMMIT, QT_PART, QT_LAND, QT_PRESENT, QT_CPU_WAIT, QT_SUBMIT_ERR, QT_SLOT };
@@ -414,6 +435,7 @@ void vka_lrz_touch(VkCommandBuffer cb, vka_img *cur, int loads, int mode);   // 
 // whole again from its storage and stays whole (vka_tex.c soft_harden). Any thread that records; no render pass may be open in cb unless upload batches are on
 void vka_tex_soft_copy(vka_img *im, int dst_level, VkCommandBuffer cb);
 void vka_tex_soft_stats(char *b, size_t n);          // soft textures now: how many, the storage bytes their finest levels take, and how many went whole
+void vka_tex_overlap_desc(const vka_img *im, char *b, size_t n);   // PEANUTS: im's storage and the live images over it (DM_VK_TEX_STATS)
 void vka_tex_big_stats(char *b, size_t n);           // the largest images the GPU has not written, with what sampled them and what lies over their storage (DM_VK_BIGIMG_MB)
 void vka_tex_kind_log(void);                          // log lines: the live images by content and by why the cache keeps them, and the largest (the ctl stats)
 int vka_rp_is_open(void);                            // a render pass is open in the replay's command buffer (vka_draw.c)
@@ -447,7 +469,8 @@ void vka_xp_ts(VkCommandBuffer cb, int site);   // DM_VK_XP_TS experiment (vka_t
 int vka_bar_scoped(void);   // PEANUTS: DM_VK_BAR_SCOPED (live, default 1); 0: every vka_barrier_stages is a full barrier again and vka_gbar.c classifies barriers as before #505/#562
 // The barrier a dispatch leaves pending (vka_draw.c vka_dispatch, "Dispatch order"): NVN orders one dispatch against the next only through the game's own barriers, so the
 // replay records the barrier after a dispatch only before other GPU work in the same command buffer (vka_disp_settle). Any full barrier recorded into it meanwhile settles it
-extern _Atomic(VkCommandBuffer) vka_disp_pend;
+extern _Atomic(VkCommandBuffer) vka_disp_pend_rc[VKA_NREC];   // PEANUTS: per recorder (VKA_RC): another recorder's dispatch took the first's owed barrier
+#define vka_disp_pend VKA_RC(vka_disp_pend)
 void vka_disp_settle(VkCommandBuffer cb);
 void vka_disp_census(uint64_t frame);   // the dispatches since the last call by shader and call site, one log line (vka_exec.c's statistics, every 1,800 frames)
 void vka_dobj_census(uint64_t frame);   // DM_VK_DISP_OBJ: the dispatch objects line(s), every DM_VK_DISP_OBJ_EVERY frames (vka_draw.c)
@@ -685,7 +708,7 @@ void vka_gbar_cb(VkCommandBuffer cb);       // the replay's command buffer (a su
 void vka_gbar_settle(VkCommandBuffer cb);   // before it ends: what is pending, recorded
 int vka_gbar_game(VkCommandBuffer cb, uint32_t bits);   // a game barrier outside a draw pass: 1 = taken, 0 = record the full barrier
 void vka_gbar_stats(char *b, size_t n, double frames);
-void vka_enc_start(VkCommandBuffer cb);     // after vkBeginCommandBuffer on the replay thread: its calls into cb are deferred (when DM_VK_ENC is on)
+void vka_enc_start(VkCommandBuffer cb, int waited);   // PEANUTS: waited: a CPU thread already blocks on this submission (recorded on the replay thread, DM_VK_ENC_WAITED)     // after vkBeginCommandBuffer on the replay thread: its calls into cb are deferred (when DM_VK_ENC is on)
 void vka_enc_stop(void);                    // before vkEndCommandBuffer / a submit / a pool use: every deferred call made, none deferred from now on
 void vka_enc_sync(void);                    // every deferred call made (a direct call that must land in order follows)
 int vka_enc_on(void);

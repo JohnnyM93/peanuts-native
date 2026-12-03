@@ -312,6 +312,15 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Found on:** [Tetris Effect: Connected](../../dm/games/0100DE501433A000/README.md) 2.0.2.2 on a OnePlus 13R (Snapdragon 8 Gen 3, Android 15), GitHub issue #455: `main+0x38bbc40` after an 8-byte request at `main+0x38bbc14`, refused at `main+0x3b17938`. The same pack ran for 10 minutes on an AYN Thor. Which allocator that phone's Android uses was not read from the device (open); the alignment check and the 8-byte size are in the game's code and the log.
 <!-- PEANUTS end -->
 
+<!-- PEANUTS begin: Wwise's rpmalloc spans (2026-11-29) -->
+### Wwise's rpmalloc spans need 64 KB from the host's Unreal heap
+
+- **Symptom:** a SIGSEGV about 1 s into the boot, right after the game opens its audio output, reading `[x9, #0x28]` with x9 a 64 KB boundary in host memory (0x70…) that has no mapping, the page before the block's own. The instruction sets bit 4 of that word (`orr w10, w10, #4`): rpmalloc's aligned-blocks flag on a span header, in an aligned allocation whose small size class is popped from a 16-byte-class free list.
+- **Cause:** Wwise's memory manager is rpmalloc, which finds a block's span header by masking the block's address to the span size (64 KB, in its config). Its map callback in the Unreal integration is `FMemory::Malloc(size rounded up to 4 KB, 4096)`: on a Switch, Unreal's allocator takes blocks that large from the OS in 64 KB pages, so they are 64 KB-aligned anyway. [The host allocator](#unreals-fmallocbinned3-replaced-by-the-host-allocator) gave exactly the 4 KB asked for, so the mask pointed below the block.
+- **Fix:** a request with an alignment of 4 KB up to 32 KB and a size of 64 KB or more gets 64 KB alignment (`align_of`, `hle_uemalloc.c`), in every layout; the UE 4.27 rule for smaller alignments is unchanged.
+- **Found on:** [LEGO Horizon Adventures](../../dm/games/010073C01AF34000/README.md) 1.4.0 (Unreal Engine 5.3.2) on a Lenovo TB520FU with Turnip: `main+0x515d3d0`; the map callback `main+0x3559e90`, its unmap `FMemory::Free`; a 4 MB request.
+<!-- PEANUTS end -->
+
 ### Unreal 5.6's page allocator never gives address space back
 
 - **Symptom:** `nn::diag` abort from `main+0x11bc`, no message, in the first battle, with about 1 GB mapped (FINAL FANTASY RESONANCE with DRAGON QUEST VII Reimagined's 2 GB region).

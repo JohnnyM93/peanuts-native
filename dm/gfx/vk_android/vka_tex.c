@@ -1632,6 +1632,18 @@ static void big_share(vka_img *im, const tex_t *t) {   // texture t shares im (s
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("large image serial %llu (%ux%u format %#x): texture serial %llu (format %#x) of the same storage and shape shares it", (unsigned long long)im->serial,
                                                                   im->w, im->h, im->d.format, (unsigned long long)t->serial, t->d.format);
 }
+void vka_tex_overlap_desc(const vka_img *im, char *b, size_t n) {   // PEANUTS: DM_VK_TEX_STATS: im's storage and the other live images over it
+    if (!n) return; b[0] = 0; if (!im) return;
+    pthread_mutex_lock(&g_tmu);
+    size_t l = (size_t)snprintf(b, n, "storage %p+%#llx mode %d; over it:", (const void *)im->mem, (unsigned long long)im->L.size, im->mode); int k = 0;
+    for (int i = 0; i < g_nlive && l < n; i++) { const vka_img *o = g_live[i];
+        if (o == im || !ranges_meet(o->mem, o->L.size, im->mem, im->L.size)) continue;
+        if (k++ >= 8) { l += (size_t)snprintf(b + l, n - l, " ..."); break; }
+        l += (size_t)snprintf(b + l, n - l, " [serial %llu %ux%u format %#x at %+lld size %#llx %s refs %d]", (unsigned long long)o->serial, o->w, o->h, o->d.format,
+                              (long long)(o->mem - im->mem), (unsigned long long)o->L.size, o->gpu_owned ? "GPU-written" : "not GPU-written", o->refs); }
+    if (!k && l < n) snprintf(b + l, n - l, " none");
+    pthread_mutex_unlock(&g_tmu);
+}
 void vka_tex_big_stats(char *b, size_t n) {
     uint64_t mn = big_min(); if (n) b[0] = 0;
     if (mn == UINT64_MAX || !n) return;

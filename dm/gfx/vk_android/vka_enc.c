@@ -39,15 +39,27 @@ enum { E_WRAP = 0, E_CALL, ENC_FNS(ENC_ID) E_N };
 static struct { ENC_FNS(ENC_REAL) } R;   // the driver's entry points
 
 enum { RING = 8 << 20 };   // bytes; a frame's ~8,000 draws make ~2 MB of calls
-static uint8_t *g_ring;
-static _Atomic uint64_t g_head, g_tail;   // bytes made / taken (positions mod RING)
-static uint64_t g_ph;                      // the producer's head (published at each call's end)
-static _Atomic int g_csleep, g_pwait;      // the consumer sleeps on g_cseq; the producer waits on g_pseq
-static _Atomic uint32_t g_cseq, g_pseq;
-static _Atomic uint64_t g_pwant;          // the tail the producer waits for
-static _Atomic(VkCommandBuffer) g_ecb;
-static _Atomic int g_running = -1;        // the record the encoder thread is in (-1: none), for the stall line    // the command buffer whose calls are deferred (NULL: none)
-static int g_up;                           // 1 thread running, -1 failed
+static uint8_t *g_ring_rc[VKA_NREC];
+#define g_ring VKA_RC(g_ring)
+static _Atomic uint64_t g_head_rc[VKA_NREC], g_tail_rc[VKA_NREC];   // bytes made / taken (positions mod RING)
+#define g_head VKA_RC(g_head)
+#define g_tail VKA_RC(g_tail)
+static uint64_t g_ph_rc[VKA_NREC];                      // the producer's head (published at each call's end)
+#define g_ph VKA_RC(g_ph)
+static _Atomic int g_csleep_rc[VKA_NREC], g_pwait_rc[VKA_NREC];      // the consumer sleeps on g_cseq; the producer waits on g_pseq
+#define g_csleep VKA_RC(g_csleep)
+#define g_pwait VKA_RC(g_pwait)
+static _Atomic uint32_t g_cseq_rc[VKA_NREC], g_pseq_rc[VKA_NREC];
+#define g_cseq VKA_RC(g_cseq)
+#define g_pseq VKA_RC(g_pseq)
+static _Atomic uint64_t g_pwant_rc[VKA_NREC];          // the tail the producer waits for
+#define g_pwant VKA_RC(g_pwant)
+static _Atomic(VkCommandBuffer) g_ecb_rc[VKA_NREC];
+#define g_ecb VKA_RC(g_ecb)
+static _Atomic int g_running_rc[VKA_NREC] = VKA_RC_ALL(-1);        // the record the encoder thread is in (-1: none), for the stall line    // the command buffer whose calls are deferred (NULL: none)
+#define g_running VKA_RC(g_running)
+static int g_up_rc[VKA_NREC];                           // 1 thread running, -1 failed
+#define g_up VKA_RC(g_up)
 static uint64_t g_n_calls, g_n_direct, g_n_waits, g_wait_ns; static _Atomic uint64_t g_busy_ns;   // statistics (vka_enc_stats)
 static _Atomic uint64_t g_wait_all;   // cumulative: the replay thread's waits for the encoder (vka_enc_waits, the [longframe] line)
 uint64_t vka_enc_waits(void) { return atomic_load(&g_wait_all); }
@@ -117,9 +129,11 @@ static void *rec_alloc(uint32_t id, size_t n) {
 // Calls are handed over in batches of DM_VK_ENC_BATCH bytes (default 4096; 0 = each call), and at once at every wait, sync, part switch and stop: each store to the
 // head wakes the encoder from WFE, and a frame makes ~45,000 calls. One wake a call kept the encoder thread busy on a prime core between calls (profile p2: 70 % of its
 // cycles in its own loop: power and heat). Nothing reaches the GPU before a part's submit, which flushes, so the batch only delays when the encoder starts on a call
-static uint64_t g_pub;        // the head published last
+static uint64_t g_pub_rc[VKA_NREC];        // the head published last
+#define g_pub VKA_RC(g_pub)
 static uint32_t g_batch = 4096;
-static uint64_t g_n_total;   // every call recorded, never reset (vka_enc_total: the instanced runs' "nothing recorded in between")
+static uint64_t g_n_total_rc[VKA_NREC];   // every call recorded, never reset (vka_enc_total: the instanced runs' "nothing recorded in between")
+#define g_n_total VKA_RC(g_n_total)
 static inline void rec_done(size_t n) { g_ph += n; g_n_calls++; g_n_total++; if (g_ph - g_pub >= g_batch) { g_pub = g_ph; publish(); } }
 static inline void flush_pub(void) { if (g_pub != g_ph) { g_pub = g_ph; publish(); } }
 
@@ -443,9 +457,10 @@ int vka_enc_tid(void) { return atomic_load_explicit(&g_enc_tid, memory_order_rel
 static inline uint64_t enc_cnt(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 #define KADD(a, i, v) __atomic_store_n(&(a)[i], (a)[i] + (v), __ATOMIC_RELAXED)
 static void *enc_main(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "vk-enc"); vka_fp_host("vk-enc");
+    if ((uintptr_t)arg == 1) __atomic_store_n(&vka_rc_tp[1], __builtin_thread_pointer(), __ATOMIC_RELEASE);   // PEANUTS: the second recorder's encoder (vka.h vka_rc), before its ring is touched
+    pthread_setname_np(pthread_self(), (uintptr_t)arg == 1 ? "vk-enc2" : "vk-enc"); vka_fp_host("vk-enc");
     vka_perf_thread(-8);   // the ADPF session and the replay thread's priority
-    atomic_store(&g_enc_tid, gettid());
+    if (!arg) atomic_store(&g_enc_tid, gettid());   // PEANUTS: (the first recorder's encoder: the pace line's)
     uint64_t t = 0, tpub = 0; unsigned samp = 0;
     for (;;) {
         uint64_t h = atomic_load_explicit(&g_head, memory_order_acquire);
@@ -499,7 +514,8 @@ static int up(void) {
     if (g_up) return g_up > 0;
     g_ring = malloc(RING);
     pthread_t th;
-    if (!g_ring || pthread_create(&th, NULL, enc_main, NULL)) { VRED("cannot start the command encoder thread: the replay thread records directly"); g_up = -1; return 0; }
+    if (!g_ring || pthread_create(&th, NULL, enc_main, (void *)(uintptr_t)vka_rc())) {   // PEANUTS: the recorder it serves (vka.h VKA_RC)
+        VRED("cannot start the command encoder thread: the replay thread records directly"); g_up = -1; return 0; }
     pthread_detach(th); g_up = 1;
     VLOG("command encoder: the replay thread's Vulkan commands are recorded on a thread of their own (DM_VK_ENC=0: on the replay thread)");
     return 1;
@@ -509,9 +525,16 @@ void vka_enc_sync(void) {
     if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire)) wait_tail(g_ph);
 }
 // The replay thread starts recording cb (after vkBeginCommandBuffer): its calls go through the ring when DM_VK_ENC is on
-void vka_enc_start(VkCommandBuffer cb) {
+// PEANUTS: waited: a CPU thread already blocks on this submission's fence (vka_worker_cpu_blocked), or the previous frame blocked often (vka_exec.c), so nothing overlaps the recording and the hand-over to the encoder and
+// the drain at its commit only add to the wait: recorded on the replay thread. Rhythm Heaven Groove's RPG mode waits for about 26 submissions of a few draws or copies a
+// frame: with the encoder for all of them 35.5 fps, without it 46 (DM_VK_ENC=0 live, Lenovo TB520FU, Turnip 27.0.0-R2); frames no thread waits on keep the encoder.
+// DM_VK_ENC_WAITED=0 (live): the encoder for these too, as before
+static _Atomic uint64_t g_n_waited;
+uint64_t vka_enc_waited(void) { return atomic_load_explicit(&g_n_waited, memory_order_relaxed); }
+void vka_enc_start(VkCommandBuffer cb, int waited) {
     vka_enc_sync();
     extern int vka_gp_active;
+    if (waited && VKA_ENV("DM_VK_ENC_WAITED", 1)) { atomic_fetch_add_explicit(&g_n_waited, 1, memory_order_relaxed); atomic_store(&g_ecb, VK_NULL_HANDLE); return; }
     if (!VKA_ENV("DM_VK_ENC", 1) || vka_gp_active || vka_nan_on() || vka_texstats_on() || !up()) { atomic_store(&g_ecb, VK_NULL_HANDLE); return; }
     { int bt = VKA_ENV("DM_VK_ENC_BATCH", 4096); g_batch = bt < 0 ? 0 : bt > (1 << 20) ? (1 << 20) : (uint32_t)bt; }   // live: from this submission
     { int us = VKA_ENV("DM_VK_ENC_SPIN", 200); atomic_store_explicit(&g_spin_ns, (uint64_t)(us < 0 ? 0 : us > 100000 ? 100000 : us) * 1000, memory_order_relaxed); }   // live: from this submission

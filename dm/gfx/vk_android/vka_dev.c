@@ -584,6 +584,11 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
     VkSemaphore ws[9]; uint64_t wv[9]; VkPipelineStageFlags wst[9];
     if (nwait > 8) { VRED_ONCE("vka_submit: %u waits, at most 8 taken: the rest are dropped", nwait); nwait = 8; }
     for (uint32_t i = 0; i < nwait; i++) { ws[i] = wait[i]; wv[i] = wait_vals[i]; wst[i] = stages[i]; }
+    {   // PEANUTS: DM_VK_SUBMIT_DELAY_US=<µs> (live, diagnostic, default 0): the frame's first submission waits that long, so the GPU starts the frame later (a test of the
+        // game writing uniform data after it hands the frame over; TotK flicker hunt). Not a fix: a timing test
+        static uint64_t last_frame = UINT64_MAX; uint64_t vka_frame(void); int us = VKA_ENV("DM_VK_SUBMIT_DELAY_US", 0);
+        if (us > 0 && cb) { uint64_t f = vka_frame(); if (f != last_frame) { last_frame = f; struct timespec ts = {us / 1000000, (long)(us % 1000000) * 1000}; nanosleep(&ts, NULL); } }
+    }
     uint64_t t0 = now_ns();
     pthread_mutex_lock(&V.qmu);
     uint64_t t1 = now_ns();
@@ -628,6 +633,7 @@ static after_rec *g_after;
 static uint64_t g_fence, g_submitted, g_done;
 static pthread_mutex_t g_fmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_fcv = PTHREAD_COND_INITIALIZER, g_scv = PTHREAD_COND_INITIALIZER;
+static int g_comp_idle;   // PEANUTS: the completion thread waits on g_scv (under g_fmu): vka_fence_post wakes it only then
 
 uint64_t vka_fence_last(void) { return __atomic_load_n(&g_fence, __ATOMIC_ACQUIRE); }   // PEANUTS(upstream-candidate)
 uint64_t vka_fence_next(void) { pthread_mutex_lock(&g_fmu); uint64_t f = g_fence + 1; __atomic_store_n(&g_fence, f, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_fmu); return f; }   // PEANUTS(upstream-candidate)
@@ -641,7 +647,8 @@ void vka_fence_post(uint64_t fence, void *ops, int n, void (*run)(void *, int)) 
     }
     g_post[fence % POST_RING] = (post_rec){fence, ops, n, run};
     if (fence > g_submitted) g_submitted = fence;
-    pthread_cond_broadcast(&g_scv); pthread_mutex_unlock(&g_fmu);
+    if (g_comp_idle) pthread_cond_broadcast(&g_scv);   // PEANUTS: only when the completion thread sleeps on it (g_comp_idle, under g_fmu): the wake's futex call at every submission was
+    pthread_mutex_unlock(&g_fmu);                      // most of this function's ~14 % of the replay thread in Rhythm Heaven Groove's RPG mode (about 46 submissions a frame)
 }
 void vka_fence_cpu(uint64_t fence, void *ops, int n, void (*run)(void *, int)) {
     if (run) run(ops, n); else free(ops);
@@ -659,7 +666,17 @@ uint64_t vka_done(void) { return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE); }
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns) {
     if (vka_done() >= fence) return 1;
     if (!timeout_ns) return 0;
-    int cw = vka_worker_cpu_wait(fence);   // a queue the replay parked at a GPU wait (vka_qsched.h), or a gate, holding this fence back goes on once the worker is stuck
+    int cw = vka_worker_cpu_wait(fence);
+    // PEANUTS: the waiting thread watches g_done itself for up to DM_VK_WAIT_SPIN_US (live, default 1000; 0 = off) before it sleeps on the condition variable: the
+    // completion thread's wake-up of a sleeping thread added to each of the ~26 small waits a frame of Rhythm Heaven Groove's RPG mode, which begin before their
+    // submission is recorded (the replay records on its own thread meanwhile). Not after a GPU hang
+    {   uint64_t sp = (uint64_t)VKA_ENV("DM_VK_WAIT_SPIN_US", 1000) * 1000;
+        if (sp && !vka_hung()) {
+            uint64_t end = now_ns() + (sp < timeout_ns ? sp : timeout_ns);
+            for (unsigned k = 0; vka_done() < fence && ((++k & 31) || now_ns() < end); ) __asm__ volatile("yield");   // (the clock every 32 passes)
+            if (vka_done() >= fence) { vka_worker_cpu_wait_end(cw); return 1; }
+        }
+    }   // a queue the replay parked at a GPU wait (vka_qsched.h), or a gate, holding this fence back goes on once the worker is stuck
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
     dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull);
@@ -892,12 +909,31 @@ VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
         struct timespec ts = {0, 250000}; nanosleep(&ts, NULL);
     }
 }
+// PEANUTS: a CPU thread blocked on this fence (vka_worker_cpu_blocked): the completion thread reads the timeline every ~20 us for up to DM_VK_TL_SPIN_US (default 3000;
+// live; 0 = off) before it blocks. A blocking vkWaitSemaphores woke late: Rhythm Heaven Groove's RPG mode waits for about 26 tiny submissions a frame (2 draws or
+// copies each, then nvnSyncWait or a finish), and from queueing to the game's wake took 0.62 ms (median) blocking, 0.46 ms reading every 0.25 ms (DM_VK_TL_POLL=1):
+// 39.4 → 43.8 fps (Lenovo TB520FU, Turnip 27.0.0-R2). Only while a CPU thread waits for it: frames no thread waits on keep the blocking wait. Not with host-signalled
+// timelines, whose counter read may wait for the GPU
+static VkResult tl_spin(uint64_t v) {
+    uint64_t us = (uint64_t)VKA_ENV("DM_VK_TL_SPIN_US", 3000);
+    if (!us || V.tl_host || vka_worker_cpu_blocked() < v) return VK_TIMEOUT;
+    uint64_t t0 = now_ns(), end = t0 + us * 1000, busy = t0 + (uint64_t)VKA_ENV("DM_VK_TL_BUSY_US", 300) * 1000;   // PEANUTS: the first DM_VK_TL_BUSY_US (live) without
+    for (;;) {                                                                                                          // sleeping: a 20 us nanosleep lasted 60-80 us on Android
+        uint64_t c = 0; VkResult r = vk.vkGetSemaphoreCounterValue(V.dev, V.tl, &c);
+        if (r) return r;
+        if (c >= v) return VK_SUCCESS;
+        uint64_t t = now_ns();
+        if (t >= end || vka_worker_cpu_blocked() < v) return VK_TIMEOUT;
+        if (t < busy) { __asm__ volatile("yield"); continue; }
+        struct timespec ts = {0, 20000}; nanosleep(&ts, NULL);
+    }
+}
 static void *completion_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); vka_fp_host("vk-complete"); void vka_perf_thread(int nice); vka_perf_thread(-8);   // vka_perf.c
     uint64_t stall_t0 = 0, stall_at = 0; int stall_logged = 0;
     for (;;) {
         pthread_mutex_lock(&g_fmu);
-        while (g_done >= g_submitted) pthread_cond_wait(&g_scv, &g_fmu);
+        while (g_done >= g_submitted) { g_comp_idle = 1; pthread_cond_wait(&g_scv, &g_fmu); g_comp_idle = 0; }   // PEANUTS: g_comp_idle
         // Wait for the next fence, not the last one handed to the queue: each fence is published (and its waiters woken) when the GPU reaches it. Waiting for the last one
         // held every earlier fence back until all work queued at that moment had run: Donkey Kong Bananza waits for its previous frame's last fence after queueing two
         // submissions of the next frame, so its wait ended only when those were done too. DM_VK_DONE_LAST=1 (live) waits for the last one, as before, for A/B runs
@@ -906,7 +942,8 @@ static void *completion_main(void *arg) {
         if (!vka_hung()) {
             // The counter is read only for DM_VK_DONE_LAST: a wait that returned has reached want, and on a driver whose zero-timeout queries wait for the GPU ("Host-signalled
             // timelines") the read waited for every submission handed to the queue, holding the timeline's lock, so the replay's next submission waited for them too
-            VkResult r = vka_tl_wait(V.tl, want, 500000000ull);
+            VkResult r = tl_spin(want);   // PEANUTS: a CPU thread waits for it (above)
+            if (r == VK_TIMEOUT) r = vka_tl_wait(V.tl, want, 500000000ull);
             if (want == sub && VKA_ENV("DM_VK_DONE_LAST", 0)) vk.vkGetSemaphoreCounterValue(V.dev, V.tl, &v);
             else v = r ? done : want;
             uint64_t t = now_ns();
@@ -1040,6 +1077,10 @@ enum { NUP = 16 };
 static struct { VkCommandBuffer cb; uint64_t val; } g_ub[NUP];
 static VkCommandPool g_upool; static uint64_t g_uval; static int g_ui = -1; static unsigned g_unext;   // g_ui: the open batch's slot (-1: none); replay thread only
 static uint64_t g_n_ubatch, g_n_uwait, g_uwait_ns;
+// PEANUTS: the open batch belongs to one thread at a time (plan: more than one recorder, vka.h VKA_RC): g_umu is held from vka_up_begin to vka_up_end (an image's whole
+// first content goes into the batch in one piece) and by vka_up_flush; recursive, as a flush or a new batch can come inside an upload (vka_up_point). One recorder takes it
+// uncontended (per image made, not per draw)
+static pthread_mutex_t g_umu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static int up_wait(uint64_t v) {   // 1 = the upload timeline reached v
     if (up_done() >= v) return 1;
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_utl, .pValues = &v};
@@ -1051,7 +1092,14 @@ static int up_wait(uint64_t v) {   // 1 = the upload timeline reached v
     return !r || vka_hung();
 }
 int vka_up_on(void) { return VKA_ENV("DM_VK_UPLOAD_BATCH", 1) != 0; }
-VkCommandBuffer vka_up_begin(void) {
+static VkCommandBuffer up_begin_locked(void);
+VkCommandBuffer vka_up_begin(void) {   // PEANUTS: under g_umu until vka_up_end (none taken when no batch is begun)
+    pthread_mutex_lock(&g_umu);
+    VkCommandBuffer cb = up_begin_locked();
+    if (!cb) pthread_mutex_unlock(&g_umu);
+    return cb;
+}
+static VkCommandBuffer up_begin_locked(void) {
     if (g_ui < 0) {
         static int failed; if (failed) return VK_NULL_HANDLE;
         if (!g_upool) {
@@ -1077,15 +1125,15 @@ VkCommandBuffer vka_up_begin(void) {
     vka_scr_up = 1;
     return g_ub[g_ui].cb;
 }
-void vka_up_end(void) { vka_scr_up = 0; }
+void vka_up_end(void) { vka_scr_up = 0; pthread_mutex_unlock(&g_umu); }
 static int is_batch(VkCommandBuffer cb) { for (int i = 0; i < NUP; i++) if (cb && g_ub[i].cb == cb) return 1; return 0; }
 // No batch can be begun (a slot's batch still runs after the hang time): the upload goes on in the submission being recorded, with its staging (the batch before it was sent,
 // so its image's first barrier and copies come before; an upload stopped half-way would leave a tracked image with part of its content for good)
 static VkCommandBuffer up_fallback(void) { vka_scr_up = 0; return vka_rp_cb(); }
-VkCommandBuffer vka_up_cur(VkCommandBuffer cb) {   // the open batch when cb was one (vka_up_point may have sent it), else cb
+VkCommandBuffer vka_up_cur(VkCommandBuffer cb) {   // the open batch when cb was one (vka_up_point may have sent it), else cb (PEANUTS: inside vka_up_begin ... vka_up_end: g_umu held)
     if (!is_batch(cb)) return cb;
     if (g_ui >= 0) return g_ub[g_ui].cb;
-    VkCommandBuffer n = vka_up_begin(); return n ? n : up_fallback();
+    VkCommandBuffer n = up_begin_locked(); return n ? n : up_fallback();
 }
 VkCommandBuffer vka_up_point(VkCommandBuffer cb) {
     if (g_ui < 0 || cb != g_ub[g_ui].cb) return cb;
@@ -1093,9 +1141,11 @@ VkCommandBuffer vka_up_point(VkCommandBuffer cb) {
     double mb = VKA_ENVF("DM_VK_UPLOAD_BATCH_MB", 64.0);
     if ((double)n < mb * 1048576.0) return cb;
     vka_up_flush();
-    VkCommandBuffer nb = vka_up_begin(); return nb ? nb : up_fallback();
+    VkCommandBuffer nb = up_begin_locked(); return nb ? nb : up_fallback();   // PEANUTS: (inside vka_up_begin ... vka_up_end: g_umu held)
 }
-void vka_up_flush(void) {
+static void up_flush_locked(void);
+void vka_up_flush(void) { pthread_mutex_lock(&g_umu); up_flush_locked(); pthread_mutex_unlock(&g_umu); }   // PEANUTS: g_umu
+static void up_flush_locked(void) {
     if (g_ui < 0) return;
     unsigned k = (unsigned)g_ui; g_ui = -1;
     VkCommandBuffer cb = g_ub[k].cb;
@@ -1128,6 +1178,12 @@ void vka_up_flush(void) {
 void vka_up_throttle(void) {
     if (!g_utl) return;
     double cap = VKA_ENVF("DM_VK_UPLOAD_INFLIGHT_MB", 256.0) * 1048576.0;
+    {   // PEANUTS: every batch's staging taken as still in flight first: under the cap, nothing to wait for, and no timeline query. Asked at every submission, the
+        // driver's timeline query (an ioctl on Qualcomm's driver) was about 5 % of the replay thread in Rhythm Heaven Groove's RPG mode (about 24 submissions a frame)
+        VkDeviceSize all = 0;
+        pthread_mutex_lock(&g_smu); for (sblk *b = g_busy; b; b = b->next) if (b->up) all += b->size; pthread_mutex_unlock(&g_smu);
+        if ((double)all <= cap) return;
+    }
     for (;;) {
         uint64_t udone = up_done(), oldest = UINT64_MAX; VkDeviceSize fl = 0;
         pthread_mutex_lock(&g_smu);

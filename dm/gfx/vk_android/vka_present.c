@@ -749,6 +749,33 @@ static void ovl_draw(VkCommandBuffer cb, unsigned k, uint32_t idx) {
     if (atomic_load(&g_ostate) == 0) { atomic_store(&g_ostate, 1); VLOG("overlay: drawn by the present (DM_VK_OVERLAY=0: the launcher's views)"); }
 }
 
+// PEANUTS: DM_VK_FRAME_STAMP=<cell px> (live, default 0 = off): the replay frame number (vka_frame() when the frame was handed to the present, as the log's "frame N") drawn
+// as a strip of cells along the bottom-left of the swapchain image: white, black (the calibration), then 16 bits of the number, high bit first (white 1, black 0), then
+// white. A screen recording then says which log frame each picture is (flicker hunt: a one-frame glitch in the video -> its frame in the log)
+static void stamp_draw(VkCommandBuffer cb, uint32_t idx, uint64_t frame) {
+    int c = VKA_ENV("DM_VK_FRAME_STAMP", 0); if (c <= 0) return;
+    if (c > 128) c = 128;
+    if (!g_sview[idx]) { VRED_ONCE("frame stamp: no attachment view of the swapchain image"); return; }
+    int W = (int)g_ext.width, H = (int)g_ext.height, n = 19; if (W < c * n || H < c * 2) return;
+    int y = H - c * 2;   // a cell's height of margin below
+    vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sview[idx], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, y}, {(uint32_t)(c * n), (uint32_t)c}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vk.vkCmdBeginRendering(cb, &ri);
+    VkClearAttachment wa = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {{1, 1, 1, 1}}}}, ba = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {{0, 0, 0, 1}}}};
+    VkClearRect wr[19], br[19]; uint32_t nw = 0, nb = 0;
+    for (int i = 0; i < n; i++) {
+        int bit = i == 0 || i == n - 1 ? 1 : i == 1 ? 0 : (int)(frame >> (15 - (i - 2)) & 1);
+        VkClearRect r = {{{i * c, y}, {(uint32_t)c, (uint32_t)c}}, 0, 1};
+        if (bit) wr[nw++] = r; else br[nb++] = r;
+    }
+    if (nw) vk.vkCmdClearAttachments(cb, 1, &wa, nw, wr);
+    if (nb) vk.vkCmdClearAttachments(cb, 1, &ba, nb, br);
+    vk.vkCmdEndRendering(cb);
+    vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+}
+
 static void swap_destroy(int surface_too) {
     if (!V.dev) return;
     vka_queue_idle();
@@ -837,7 +864,7 @@ static void window_take(void) {   // g_pmu held
 }
 
 // ---------- The present queue ----------
-typedef struct { tex_t t; double period; int crop[4], has_crop; uint64_t ticket, fence; vka_img *src; double hold; } pq_item;   // src, hold: a generated frame (vka_framegen.c)
+typedef struct { tex_t t; double period; int crop[4], has_crop; uint64_t ticket, fence; vka_img *src; double hold; uint64_t frame; } pq_item;   // PEANUTS: frame: vka_frame() at the fill (DM_VK_FRAME_STAMP)   // src, hold: a generated frame (vka_framegen.c)
 static pq_item g_pq[PQ];
 static uint64_t g_pq_in, g_pq_read, g_pq_done, g_pq_fill;   // tickets: reserved, taken by the present thread, shown; filled (a ticket is reserved by the game's present, filled when the replay reaches it: vka_worker.c)
 
@@ -884,6 +911,16 @@ static void suboptimal(void) {
 // rate has held that long. Donkey Kong Bananza's controller switches its interval 1 <-> 2 every few seconds on the phone (60 <-> 30 fps); following each switch sent the
 // Honor panel (LTPO) to 30 Hz and back: 24-46 changes to 30 Hz in a 3-minute run (stutter-agent base1 / base2), and the first frames at 60 after each were shown at 30 Hz
 // until the panel came back up, a hitch at every switch. With the panel held at 60 Hz a 30 fps stretch is shown by display timing, each image for two refreshes
+// PEANUTS: the rate the host holds the game to: the frame limit (nxhost_fps_limit_get) or a cap an engine limiter holds (dm_fps_target with dm_fps_lock_engine: Unreal's
+// t.MaxFPS at 40 or 45). Such a cap leaves the game's present interval at 1, so the period the game declares said 60 fps: LEGO Horizon Adventures at its 45 cap voted
+// 60 for the window, the 120 Hz panel stayed and each frame was shown for 2 or 3 refreshes (16.7 / 25 ms judder); 45 lets the panel take 90 Hz, 2 refreshes each. 0: none
+static int host_cap_fps(void) {
+    int nxhost_fps_limit_get(void) __attribute__((weak)), dm_fps_target(void) __attribute__((weak)), dm_fps_lock_engine(void) __attribute__((weak));
+    int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0;
+    int t = &dm_fps_target && &dm_fps_lock_engine && VKA_ENV("DM_VK_CAP_VOTE", 1) ? dm_fps_target() : 0;
+    if (t > 0 && !dm_fps_lock_engine()) t = 0;
+    return lim > 0 && (t <= 0 || lim < t) ? lim : t > 0 ? t : 0;
+}
 static void frame_rate(double period) {
     int fps = period > 0 ? (int)(1 / period + 0.5) : 0;
     if (fps < 10 || fps > 240 || !g_win) return;
@@ -1032,6 +1069,7 @@ static int present_one(const pq_item *it) {
     } else if (im && !blit) VRED_ONCE("window texture serial %llu (format %#x) cannot be blitted to the swapchain: presented black", (unsigned long long)im->serial, im->d.format);
     if (blit >= 0) vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     ovl_draw(cb, k, idx);   // the launcher's overlay over the picture (generated frames too)
+    stamp_draw(cb, idx, it->frame);   // PEANUTS: DM_VK_FRAME_STAMP
     if (!it->src) vka_ctl_shot_record(cb, im, g_pfmt, cx, cy, cw, ch);   // the game's own frames only
     if (rb) vka_rb_record(cb);   // PEANUTS: texture readback: a companion's queued copies ride in this command buffer (above)
     vk.vkEndCommandBuffer(cb);
@@ -1044,8 +1082,7 @@ static int present_one(const pq_item *it) {
     // PEANUTS begin (upstream-candidate): the content-rate hint follows the effective cap; frame generation keeps its output rate.
     double vote_period = it->period;
     if (!g_fg_on) {
-        int nxhost_fps_limit_get(void) __attribute__((weak));
-        int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0;
+        int lim = host_cap_fps();
         if (lim > 0 && vote_period < 1.0 / lim) vote_period = 1.0 / lim;
     }
     frame_rate(vote_period); refresh_poll();
@@ -1112,8 +1149,7 @@ static int present_one(const pq_item *it) {
         // remain for frame generation, for periods that are no whole number of refreshes, and until the grid is measured
         uint64_t grid = 0;
         if (!g_fg_on && it->ticket && g_panel.period && VKA_ENV("DM_VK_PRESENT_GRID", 1)) {
-            int nxhost_fps_limit_get(void) __attribute__((weak));
-            int lim = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0, late = 0; uint64_t per = period;
+            int lim = host_cap_fps(), late = 0; uint64_t per = period;
             if (lim > 0 && per < 1000000000ull / (uint64_t)lim) per = 1000000000ull / (uint64_t)lim;
             // PEANUTS(upstream-candidate): honor the compositor queue deadline, not merely a future desired-present timestamp.
             uint64_t lead = VKA_ENV("DM_VK_PRESENT_DEADLINE", 1) ? atomic_load_explicit(&g_presentation_deadline, memory_order_relaxed) : 0;
@@ -1218,7 +1254,7 @@ void vka_present_fill(uint64_t tk, const tex_t *t, double period_s, const int cr
     // The last submission handed to the queue, not the last fence reserved: a submission another thread is still recording (its fence taken at the top of mtl_sub_commit) would
     // be queued after this copy, which then waits for it forever (a wait-before-signal on one queue). On the Adreno 840 phone that froze the queue while the first level loaded
     // (fence N+2 never reached at N, android-perf c1ff15fa, three runs), and the compositor waiting on the frame restarted the system server
-    it->ticket = tk; it->fence = vka_fence_queued(); it->src = NULL; it->hold = 0;
+    it->ticket = tk; it->fence = vka_fence_queued(); it->src = NULL; it->hold = 0; { uint64_t vka_frame(void); it->frame = vka_frame(); }   // PEANUTS: DM_VK_FRAME_STAMP
     uint64_t res = vka_fence_last();
     if (res > it->fence && !vka_worker_on()) { static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
         if (k <= 3 || !(k & (k - 1))) VLOG("present ticket %llu came while fence %llu was still being recorded (%llu queued): the present waits for %llu (%llu such presents)",
