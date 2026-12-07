@@ -462,12 +462,11 @@ int android_controller_support(const void *arg, int *count) {
     pthread_mutex_unlock(&g_mu);
     if (dm_thread_native_wait) dm_thread_native_wait(0);   // PEANUTS: left without the lock (the leave waits out a stop under way); done stays set until this thread clears the screen below
     pthread_mutex_lock(&g_mu);
-    int ok = g_join.done == 1, own = -1;
-    if (ok) { join_apply(); if (count) *count = pad_join_count(&g_join); own = pad_join_count(&g_join) >= 2 && g_join.player[0] && g_join.player[0] != HANDHELD; }
+    int ok = g_join.done == 1;
+    if (ok) { join_apply(); if (count) *count = pad_join_count(&g_join); }
     g_ok_ns = now_ns(); g_ok_players = ok ? pad_join_count(&g_join) : 0; g_ok_min = g_join.min; g_ok_max = g_join.max;
     g_joining = 0;
     pthread_mutex_unlock(&g_mu);
-    if (own >= 0) dm_hid_player1_own(own);   // outside g_mu: it signals the game's style events
     fn(atomic_load(&g_ctrl_ctx), 0);
     input_hold(0);
     return ok;
