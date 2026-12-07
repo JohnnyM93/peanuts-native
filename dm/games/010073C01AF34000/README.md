@@ -4,9 +4,20 @@ Guerrilla / Studio Gobo. **Unreal Engine 5.3.2** (`UnrealEngine-5_3_2` in `main`
 
 ## Status
 
-**Plays on Android on Turnip.** The survey (`scripts/build_ipa_from_nsp.py`, `dm/games/profile_guess.py`) wrote the profile from a `.nup` of the base game, the update and both add-ons (`010073C01AF35001`, `010073C01AF35002`). By hand: the memory keys (see [Memory](#memory)) and the frame-rate rows. It has not run on a Mac.
+**Plays on Android on Turnip; Qualcomm's drivers have open faults (see [Open](#open)).** It has not run on a Mac.
 
-2026-12-03, Lenovo TB520FU, Turnip, handheld (1280x720), a test build of `dev` with the pull requests this profile needs (see [Found on this game](#found-on-this-game)), a fresh pipeline cache: about 19 minutes of play through the village and into the first level, loading zones included, no crash. The log's `[RED]` lines are the counters the Vulkan replay does not keep on Android (`not yet on Android`). The cap was changed while playing, about 2.5 minutes each (`[nvn] timing` lines, the first block after each change left out):
+2026-12-07, AYANEO Pocket FIT (Snapdragon 8 Gen 3, 16 GB, Android 14), handheld, a build of `dev` (52920ba1) with only pull requests 1607, 1606 and 1603 and this profile, the pack prepared by that build on the device. The cap at 60 (the profile's default), the AYANEO Gaming preset with the fan at high and no other cooling. Each driver started from an empty pipeline cache; the game process's total PSS was sampled every 2 minutes (`dumpsys meminfo`). The route: the village (the game starts there and returns there between levels) and levels 5 to 7 of a save.
+
+| Driver | Played | Dropped | Frame time p50 / p95 (median of blocks) | Slowest | PSS (every 2 min, from the second minute) | Result |
+|---|---|---|---|---|---|---|
+| Turnip 27.0.0-R2 | 33 min (117,508 frames) | 239 | 16.7 / 18.4 ms | 938 ms (an area load) | 3.08 to 3.74 GiB, up and down with the areas (3.73 at the end) | no crash, no Vulkan or device-lost line; 5 audio underruns, all in the first 41 s |
+| Qualcomm 886.6 (StevenMXZ) | 32 min (about 114,800 frames) | 203 | 16.7 / 18.4 ms | 1,064 ms (an area load) | 3.61 GiB, rising at every sample to 7.11 GiB | no crash, no Vulkan or device-lost line; 5 audio underruns, all in the first 22 s; drawing faults (see [Open](#open)) |
+| Qualcomm system driver (07/17/24, compiler E031.45.02.16) | none | | | | | crashes about 4.3 s after start, 3 starts of 3 (see [Open](#open)) |
+
+- Heat: thermal status 3 (severe) from about the second minute on, with both drivers; battery 30 to 37 degrees C on R2.
+- The smoke route (`smoke.tsv`) is from a scripted boot of the same build on R2: `DM_KEYS=f1550:A` takes Continue, and Aloy was in the village under control by frame 2,643 at 50 s with a warm pipeline cache.
+
+The per-cap measurements are from an earlier build. 2026-12-03, Lenovo TB520FU, Turnip, handheld (1280x720), a test build of `dev` with the pull requests this profile needs (see [Found on this game](#found-on-this-game)), a fresh pipeline cache: about 19 minutes of play through the village and into the first level, loading zones included, no crash. The log's `[RED]` lines are the counters the Vulkan replay does not keep on Android (`not yet on Android`). The cap was changed while playing, about 2.5 minutes each (`[nvn] timing` lines, the first block after each change left out):
 
 | Cap | Frames | Frame time median | p95 (median of blocks) | Slowest | fps median (min) | Sound: game pace / tempo |
 |---|---|---|---|---|---|---|
@@ -17,20 +28,19 @@ Guerrilla / Studio Gobo. **Unreal Engine 5.3.2** (`UnrealEngine-5_3_2` in `main`
 | 60 again | 8,700 | 16.8 ms | 18.6 ms | 1,266 ms | 59.8 (56.8) | 0.994 / 0.999 |
 
 - The slowest frames (0.4 to 1.3 s) are area loads: the game's GameThread busy and files read, then 64 to 93 new textures uploaded; none made a pipeline.
+- The cap does not decide how long an area load takes. Each is two long frames (the GameThread busy with 25 to 33 MB read, then the uploads): 1.54, 1.07 and 1.97 s in all at 60, and 1.02 s (421 + 603 ms) for the one in a later 30 fps part of the same run, which is not in the table. The table's 30 fps part had no area load.
 - Game speed: from the same spot in the village, the left stick held forward for 3.0 s (`DM_CTL` `LUp~3`) at 30 fps and at 60 fps ended at the same place in open ground (the screenshots after each walk match). Unreal steps by the time a frame took, so the speed holds at every cap.
-- Memory: the footprint peaked at 3,150 MiB, the Unreal heap at 1.00 GB in use.
-- Heat: thermal status 3 (severe) from the first 60 fps part on, headroom 0.86 to 1.31, as in the earlier handheld run.
+- Memory: the footprint peaked at 3,150 MiB, the Unreal heap between 1.00 and 1.25 GB in use.
+- Heat: thermal status 3 (severe) from the first 60 fps part on, headroom 0.86 to 1.31.
 
-Earlier sessions on the same tablet and driver (test builds of 2026-11-29 and 2026-11-30, the same profile):
+An earlier session on the same tablet and driver (a test build of 2026-11-29 or 2026-11-30, the same profile); docked was not rerun:
 
 - Docked, 60 fps: 11 minutes of play (38,351 frames on screen, 479 dropped), no `[RED]` line and no crash. Frame rate min / median / max 26.5 / 59.9 / 60.5 over 45 readings; 667 frames over the long-frame mark (the worst 1.3 s); the memory footprint up to 3.0 GB and the Unreal heap up to 0.75 GB. Both add-ons were reported as owned and mounted (`aoc: reporting 2 add-on contents`).
-- Handheld (1280x720), 60 fps: about 10 minutes (33,300 frames), no `[RED]` line and no crash, but 3,488 frames dropped and 1,940 long frames, nearly all after about 2.5 minutes, when the tablet's thermal status went to 3 (severe) and stayed with cores capped. The long frames were the replay's recording and GPU time, not new pipelines or uploads. The memory footprint reached 3.1 GB.
-- 45 fps, standing still in the village centre for 6 minutes: 44.8 fps median; each frame about 2,700 draws in 76 render passes, GPU busy 7.4 ms of the 22.2 ms period. The heat is CPU work: the game's own threads used about 1.17 cores (GameThread 0.28, RenderThread 0.25, RHIThread 0.17) and did not spin, the host's replay and encoder about 0.3 core each.
 
 ## Tested on
 
+- AYANEO Pocket FIT (Snapdragon 8 Gen 3, 16 GB, Android 14): Turnip 27.0.0-R2 plays; Qualcomm 886.6 plays with drawing faults; the Qualcomm system driver crashes at start (see [Open](#open)). The pack was prepared on the device.
 - Lenovo TB520FU (Snapdragon SM8650, 16 GB, Android 17), Turnip (Mr Purple T30-toasted). The pack was built on the tablet from the `.nup`.
-- Not on Qualcomm's driver (see [Open](#open)).
 
 ## Builds
 
@@ -50,12 +60,7 @@ Both shader libraries are in IoStore. The update's `Glow/Content/Paks/Glow-Switc
 
 ## Memory
 
-The rewriter's engine-wide Unreal steps find this `main` without a build ID:
-
-- `dm/tools/ue_region.py`: `nninitStartup` (`main+0x11d90`) reserves the engine region at `main+0x12170`, with its size stored from x1 at `main+0x1216c` (the `csel` form of UE 4.27 and 5). [Unreal's engine address region](../../../docs/reference/memory.md#unreals-engine-address-region-and-its-options).
-- `dm/tools/ue_malloc.py`: FMallocBinned3 with the UE 5 slot layout (name getter slot 22). Its constructor is at `main+0x8d290`, called at `main+0x1218c`, with the vtable at `main+0x7e5b598`.
-
-`mem_reserve 0xF0000000` and `mem_alias 0xC8000000` are the survey's guess for this engine: Demon Slayer 2's and Double Dragon Revive's Android sizes (Demon Slayer 2 is the same engine version and nearly the same SDK). They were not measured on this game; with them the Unreal region got 2.81 GB at alias +0.06 GB.
+`mem_reserve 0xF0000000` and `mem_alias 0xC8000000` (the rewriter's Unreal steps are in `game.tsv`'s comments): in the 2026-12-07 runs the alias region (3.12 GB) was mapped past +1.25 GB but not to +1.50 GB with both drivers (`hle_svc.c` logs each 256 MB crossed), so Unreal's 2.81 GB region (from +0.06 GB) used under 1.44 GB of it; the Unreal heap, a host malloc zone outside it, stayed between 1.00 and 1.25 GB in use. The sizes stay, as the region is address space reserved without memory behind it.
 
 ## Found on this game
 
@@ -67,8 +72,7 @@ Each is in its own pull request, which this profile needs first:
 
 ## Open
 
-- A run on Qualcomm's driver.
-- The memory sizes are not measured (see [Memory](#memory)).
+- Qualcomm's system driver on the AYANEO Pocket FIT (07/17/24, compiler E031.45.02.16) crashes about 4.3 s after start, every time (3 starts): SIGSEGV, a read of 0x48 at `libllvm-qgl.so+0x463ae4` (lr `+0x2ec048`), inside the driver's shader compiler on a host thread, not a guest thread; the log's last lines before it are pipelines being made. The shader chain is not changed by this profile or the pull requests it needs.
+- Qualcomm 886.6 (StevenMXZ): objects and patches of ground turn black and back, even standing still, and whether they do changes with small moves of the character; some fire lights draw as a hard square on the ground, not on every fire and not always on the same one. Both with every pipeline in the cache (a later start skipped 0 draws), so not pipelines still being made. Turnip R2 shows neither. The game's PSS rose at every sample, from 3.61 GiB at the second minute to 7.11 GiB at the thirtieth (Turnip R2: between 3.08 and 3.74 GiB).
 - The add-ons' content in game was not played.
-- The keys file is of handheld play on Turnip only (the village and the first level).
-- `tex_dyn_slots` is off. FINAL FANTASY RESONANCE and OCTOPATH TRAVELER 0 need it for Unreal's particle vertex factories; Double Dragon Revive and Demon Slayer 2 do not set it.
+- The smoke route has not run on a Mac.
