@@ -720,17 +720,19 @@ static void sw_nap(void *c) { (void)c; struct timespec ts = {0, 20000}; nanoslee
 static const vksw_ops g_sw = { NULL, sw_read, sw_blocked, sw_done, sw_now, sw_relax, sw_nap };
 // Both spins are a game's choice: DM_VK_GPU_SPIN=1, which the launcher passes for a profile with gpu_wait_spin 1 (dm/games/README.md), gives them their defaults;
 // without it they are off unless DM_VK_TL_SPIN_US / DM_VK_WAIT_SPIN_US set them. They cost CPU time, and so power and heat, while a game thread waits
+int vka_rec_tid(void);   // vka_exec.c: the thread that records submissions
 static int gpu_spin(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_GPU_SPIN"); on = e && *e && strcmp(e, "0") != 0; } return on; }
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns) {
     if (vka_done() >= fence) return 1;
     if (!timeout_ns) return 0;
     int cw = vka_worker_cpu_wait(fence);   // a queue the replay parked at a GPU wait (vka_qsched.h), or a gate, holding this fence back goes on once the worker is stuck
     // The waiting thread watches g_done itself for up to DM_VK_WAIT_SPIN_US (live; default 1000 with DM_VK_GPU_SPIN, else 0 = off) before it sleeps on the condition
-    // variable, napping after the first 150 us (the replay worker waits here too): the completion
+    // variable, napping after its first 800 us on a game thread and 150 us on the thread that records submissions (vksw_watch_busy): the completion
     // thread's wake of a sleeping thread added to each of the ~26 small waits a frame of Rhythm Heaven Groove's RPG mode, which begin before their submission is
     // recorded (the replay records on its own thread meanwhile). Not after a GPU hang
     {   uint64_t sp = (uint64_t)VKA_ENV("DM_VK_WAIT_SPIN_US", gpu_spin() ? 1000 : 0) * 1000;
-        if (sp && !vka_hung() && vksw_watch(&g_sw, fence, sp < timeout_ns ? sp : timeout_ns, 150000)) { vka_worker_cpu_wait_end(cw); return 1; }   // (vka_spinwait.h)
+        uint64_t w = sp < timeout_ns ? sp : timeout_ns;
+        if (sp && !vka_hung() && vksw_watch(&g_sw, fence, w, vksw_watch_busy(gettid() == vka_rec_tid(), w))) { vka_worker_cpu_wait_end(cw); return 1; }   // (vka_spinwait.h)
     }
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
