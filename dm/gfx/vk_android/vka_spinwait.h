@@ -44,7 +44,14 @@ static inline int vksw_timeline(const vksw_ops *o, vksw_budget *b, uint64_t v, u
     return r;
 }
 // The waiting thread, before it sleeps on the condition variable: watches the done fence for up to ns, the first busy_ns without sleeping (the clock read every
-// 32 passes), then with naps (the replay worker waits here too, on the thread that records the next submission). Whether fence is done
+// 32 passes), then with naps. Whether fence is done
+// The watch's busy part for the waiting thread, at most ns: the thread that records submissions (the replay worker, whose own waits, for example for a slot to
+// reuse, hold back the next recording) naps after its first VKSW_REC_BUSY_NS, a game thread after VKSW_GAME_BUSY_NS. Rhythm Heaven Groove's RPG mode on a
+// Lenovo TB520FU with the Qualcomm driver: a game thread napping after 150 us ran it at about 55 fps, 400 us held 60, and the game's frame interval p99
+// levelled off from about 800 us (frame-rate.md)
+#define VKSW_REC_BUSY_NS 150000ull
+#define VKSW_GAME_BUSY_NS 800000ull
+static inline uint64_t vksw_watch_busy(int rec_thread, uint64_t ns) { uint64_t b = rec_thread ? VKSW_REC_BUSY_NS : VKSW_GAME_BUSY_NS; return ns < b ? ns : b; }
 static inline int vksw_watch(const vksw_ops *o, uint64_t fence, uint64_t ns, uint64_t busy_ns) {
     uint64_t t0 = o->now(o->ctx), end = t0 + ns, busy = t0 + (busy_ns < ns ? busy_ns : ns);
     for (unsigned k = 0; o->done(o->ctx) < fence && ((++k & 31) || o->now(o->ctx) < busy); ) o->relax(o->ctx);
