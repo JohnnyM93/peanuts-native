@@ -17,23 +17,37 @@ typedef struct {
     void (*nap)(void *ctx);                    // a short sleep (~20 us asked)
 } vksw_ops;
 
+// The spin spent on one blocked wait: the fence a CPU thread is blocked on, and the time the completion thread has read the timeline for it. The completion thread
+// waits for one fence at a time, so a thread blocked several fences ahead would get a new spin for each fence in between; the budget is the wait's, not the fence's
+typedef struct { uint64_t fence, used_ns; } vksw_budget;
+
 // The completion thread, before its blocking wait for value v: only while a CPU thread is blocked on v or later, and not on host-signalled timelines (host), reads
-// the counter for up to us microseconds: the first busy_us without sleeping, then with naps. VKSW_REACHED, VKSW_GAVE_UP, or the read's error
-static inline int vksw_timeline(const vksw_ops *o, uint64_t v, uint64_t us, uint64_t busy_us, int host) {
-    if (!us || host || o->blocked(o->ctx) < v) return VKSW_GAVE_UP;
-    uint64_t t0 = o->now(o->ctx), end = t0 + us * 1000, busy = t0 + busy_us * 1000;
+// the counter for what is left of us microseconds for the blocked wait (b): the wait's first busy_us without sleeping, then with naps. VKSW_REACHED, VKSW_GAVE_UP,
+// or the read's error
+static inline int vksw_timeline(const vksw_ops *o, vksw_budget *b, uint64_t v, uint64_t us, uint64_t busy_us, int host) {
+    uint64_t w = us && !host ? o->blocked(o->ctx) : 0;
+    if (!us || host || w < v) return VKSW_GAVE_UP;
+    if (w != b->fence) { b->fence = w; b->used_ns = 0; }   // another blocked wait: a new budget
+    uint64_t total = us * 1000, busy_ns = busy_us * 1000;
+    if (b->used_ns >= total) return VKSW_GAVE_UP;
+    uint64_t t0 = o->now(o->ctx), end = t0 + (total - b->used_ns), busy = t0 + (b->used_ns < busy_ns ? busy_ns - b->used_ns : 0), t = t0;
+    int r;
     for (;;) {
-        uint64_t c = 0; int r = o->read(o->ctx, &c);
-        if (r) return r;
-        if (c >= v) return VKSW_REACHED;
-        uint64_t t = o->now(o->ctx);
-        if (t >= end || o->blocked(o->ctx) < v) return VKSW_GAVE_UP;
+        uint64_t c = 0; r = o->read(o->ctx, &c);
+        if (r) break;
+        if (c >= v) { r = VKSW_REACHED; break; }
+        t = o->now(o->ctx);
+        if (t >= end || o->blocked(o->ctx) < v) { r = VKSW_GAVE_UP; break; }
         if (t < busy) o->relax(o->ctx); else o->nap(o->ctx);
     }
+    b->used_ns += (r == VKSW_GAVE_UP ? t : o->now(o->ctx)) - t0;
+    return r;
 }
-// The waiting thread, before it sleeps on the condition variable: watches the done fence for up to ns (the clock read every 32 passes). Whether fence is done
-static inline int vksw_watch(const vksw_ops *o, uint64_t fence, uint64_t ns) {
-    uint64_t end = o->now(o->ctx) + ns;
-    for (unsigned k = 0; o->done(o->ctx) < fence && ((++k & 31) || o->now(o->ctx) < end); ) o->relax(o->ctx);
+// The waiting thread, before it sleeps on the condition variable: watches the done fence for up to ns, the first busy_ns without sleeping (the clock read every
+// 32 passes), then with naps (the replay worker waits here too, on the thread that records the next submission). Whether fence is done
+static inline int vksw_watch(const vksw_ops *o, uint64_t fence, uint64_t ns, uint64_t busy_ns) {
+    uint64_t t0 = o->now(o->ctx), end = t0 + ns, busy = t0 + (busy_ns < ns ? busy_ns : ns);
+    for (unsigned k = 0; o->done(o->ctx) < fence && ((++k & 31) || o->now(o->ctx) < busy); ) o->relax(o->ctx);
+    while (o->done(o->ctx) < fence && o->now(o->ctx) < end) o->nap(o->ctx);
     return o->done(o->ctx) >= fence;
 }

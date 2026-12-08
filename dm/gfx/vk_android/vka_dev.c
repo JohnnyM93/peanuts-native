@@ -718,15 +718,19 @@ static uint64_t sw_now(void *c) { (void)c; return now_ns(); }
 static void sw_relax(void *c) { (void)c; __asm__ volatile("yield"); }
 static void sw_nap(void *c) { (void)c; struct timespec ts = {0, 20000}; nanosleep(&ts, NULL); }   // (a 20 us nanosleep lasted 60-80 us on Android)
 static const vksw_ops g_sw = { NULL, sw_read, sw_blocked, sw_done, sw_now, sw_relax, sw_nap };
+// Both spins are a game's choice: DM_VK_GPU_SPIN=1, which the launcher passes for a profile with gpu_wait_spin 1 (dm/games/README.md), gives them their defaults;
+// without it they are off unless DM_VK_TL_SPIN_US / DM_VK_WAIT_SPIN_US set them. They cost CPU time, and so power and heat, while a game thread waits
+static int gpu_spin(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_GPU_SPIN"); on = e && *e && strcmp(e, "0") != 0; } return on; }
 int vka_wait_done(uint64_t fence, uint64_t timeout_ns) {
     if (vka_done() >= fence) return 1;
     if (!timeout_ns) return 0;
     int cw = vka_worker_cpu_wait(fence);   // a queue the replay parked at a GPU wait (vka_qsched.h), or a gate, holding this fence back goes on once the worker is stuck
-    // The waiting thread watches g_done itself for up to DM_VK_WAIT_SPIN_US (live, default 1000; 0 = off) before it sleeps on the condition variable: the completion
+    // The waiting thread watches g_done itself for up to DM_VK_WAIT_SPIN_US (live; default 1000 with DM_VK_GPU_SPIN, else 0 = off) before it sleeps on the condition
+    // variable, napping after the first 150 us (the replay worker waits here too): the completion
     // thread's wake of a sleeping thread added to each of the ~26 small waits a frame of Rhythm Heaven Groove's RPG mode, which begin before their submission is
     // recorded (the replay records on its own thread meanwhile). Not after a GPU hang
-    {   uint64_t sp = (uint64_t)VKA_ENV("DM_VK_WAIT_SPIN_US", 1000) * 1000;
-        if (sp && !vka_hung() && vksw_watch(&g_sw, fence, sp < timeout_ns ? sp : timeout_ns)) { vka_worker_cpu_wait_end(cw); return 1; }   // (vka_spinwait.h)
+    {   uint64_t sp = (uint64_t)VKA_ENV("DM_VK_WAIT_SPIN_US", gpu_spin() ? 1000 : 0) * 1000;
+        if (sp && !vka_hung() && vksw_watch(&g_sw, fence, sp < timeout_ns ? sp : timeout_ns, 150000)) { vka_worker_cpu_wait_end(cw); return 1; }   // (vka_spinwait.h)
     }
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (timeout_ns > 3600000000000ull ? 3600000000000ull : timeout_ns);
@@ -961,14 +965,16 @@ VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
         struct timespec ts = {0, 250000}; nanosleep(&ts, NULL);
     }
 }
-// While a CPU thread is blocked on this fence (vka_worker_cpu_blocked), the completion thread reads the timeline for up to DM_VK_TL_SPIN_US (live, default 3000; 0 = off)
-// before it blocks: the first DM_VK_TL_BUSY_US (live, default 300) without sleeping, then every ~20 us (vka_spinwait.h vksw_timeline). A blocking vkWaitSemaphores
+// While a CPU thread is blocked on this fence or a later one (vka_worker_cpu_blocked), the completion thread reads the timeline before it blocks, for up to
+// DM_VK_TL_SPIN_US (live; default 3000 with DM_VK_GPU_SPIN, else 0 = off) in all for that blocked wait, whichever fences it waits for meanwhile: the wait's first
+// DM_VK_TL_BUSY_US (live, default 300) without sleeping, then every ~20 us (vka_spinwait.h vksw_timeline). A blocking vkWaitSemaphores
 // woke late: Rhythm Heaven Groove's RPG mode waits for about 26 tiny submissions a frame (2 draws or copies each, then nvnSyncWait or a finish), and from queueing to
 // the game's wake took 0.62 ms (median) blocking, 0.46 ms reading every 0.25 ms. Frames no thread waits on keep the blocking wait. Not with host-signalled
 // timelines, whose counter read may wait for the GPU
+static vksw_budget g_spin;   // the blocked wait's spin so far (the completion thread's own)
 static VkResult tl_spin(uint64_t v) {
-    uint64_t us = (uint64_t)VKA_ENV("DM_VK_TL_SPIN_US", 3000);
-    return (VkResult)vksw_timeline(&g_sw, v, us, us ? (uint64_t)VKA_ENV("DM_VK_TL_BUSY_US", 300) : 0, V.tl_host);
+    uint64_t us = (uint64_t)VKA_ENV("DM_VK_TL_SPIN_US", gpu_spin() ? 3000 : 0);
+    return (VkResult)vksw_timeline(&g_sw, &g_spin, v, us, us ? (uint64_t)VKA_ENV("DM_VK_TL_BUSY_US", 300) : 0, V.tl_host);
 }
 static void *completion_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); vka_fp_host("vk-complete"); void vka_perf_thread(int nice); vka_perf_thread(-8);   // vka_perf.c
