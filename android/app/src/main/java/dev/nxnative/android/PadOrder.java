@@ -121,12 +121,15 @@ final class PadOrder {
         for (Pad p : l) connected(p);
     }
 
-    /** A gamepad-like device connected; true when it has a player now (only the chosen device: atConnect). At a TV the first controller connecting makes the
-     *  handheld's own controls let their player go, unless they were just used (forFirstController); the controller takes a player from its first press */
+    /** A gamepad-like device connected; true when it has a player now (only the chosen device: atConnect). One the host already has a player for (the game's screen
+     *  opened again while the game runs, and this PadOrder is new) is taken back with that player at once, nothing traded or let go: it was pressed before. At a TV
+     *  the first controller connecting makes the handheld's own controls let their player go, unless they were just used (forFirstController); the controller takes
+     *  a player from its first press */
     boolean connected(Pad p) {
         if (pads.containsKey(p.id) && playing.contains(p.id)) return true;
         boolean first = tv && rank(p, chosen, tv) == CONTROLLER && !controller();
         pads.put(p.id, p);
+        if (host.player(p.id) >= 0) { if (host.add(p) < 0) return false; playing.add(p.id); return true; }
         if (first) forFirstController();
         return atConnect(p, chosen, tv) && join(p, false);
     }

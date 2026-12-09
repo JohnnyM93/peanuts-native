@@ -230,6 +230,20 @@ public final class PadOrderJvmTest {
         o.start(Arrays.asList(XIAOMI, GAMESIR));
         o.choose("d-uinput");
         check(h.player(3) == 0 && h.player(22) == -1 && o.plays(3), "a silent device chosen: player 1");
+
+        h = new Slots(); o = new PadOrder(h, "", false);   // the game's screen opens again: a new PadOrder, the host keeps its players
+        o.start(Arrays.asList(FIT_COPY, FIT_PAD, GAMESIR));
+        o.active(GAMESIR); o.active(FIT_PAD);
+        o = new PadOrder(h, "", false);
+        o.start(Arrays.asList(FIT_COPY, FIT_PAD, GAMESIR));
+        check(o.plays(22) && o.plays(75) && !o.plays(10) && h.player(22) == 0 && h.player(75) == 1 && h.player(10) == -1 && h.firsts == 0,
+                "screen opened again: the players the host has are taken back as they were, the idle copy still none");
+        h = new Slots(); o = new PadOrder(h, "", true);   // ... at a TV with the Thor's own controls playing beside a controller: nobody is let go
+        o.start(Arrays.asList(ODIN, XBOX));
+        o.active(ODIN); o.active(XBOX);
+        o = new PadOrder(h, "", true);
+        o.start(Arrays.asList(ODIN, XBOX));
+        check(o.plays(41) && o.plays(30) && h.player(30) == 0 && h.player(41) == 1 && h.releases == 0, "screen opened again at a TV: the Thor keeps its player, nothing is let go");
         System.out.println("ok");
     }
 }
