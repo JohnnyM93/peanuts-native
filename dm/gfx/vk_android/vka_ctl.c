@@ -11,7 +11,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vk_android.h"
-#include "vka_gate.h"
+#include "vka_dgate.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,12 +48,12 @@ static int str_get(const char *key, char *out, size_t n) {   // 1 = set (out hol
     return r;
 }
 int vka_env_str(const char *key, char *out, size_t n) { return str_get(key, out, n); }
-// An unset switch's default: a default gate's old one for a game below the gate's epoch (vka_gate.h), with one [gate] line for the switch in the run; else the call site's
+// An unset switch's default: a default gate's old one for a game below the gate's epoch (vka_dgate.h), with one [gate] line for the switch in the run; else the call site's
 static double gate_default(const char *key, double def) {
-    const vka_gate *gt = vka_gate_of(vka_gates, VKA_NGATES, key, DM_GAME_BASELINE);
+    const vka_dgate *gt = vka_dgate_of(vka_dgates, VKA_NDGATES, key, DM_GAME_BASELINE);
     if (!gt) return def;
-    static _Atomic unsigned char said[VKA_NGATES + 1];
-    if (!atomic_exchange(&said[gt - vka_gates], 1)) { char b[192]; vka_gate_line(b, sizeof b, gt, DM_GAME_BASELINE); LOG("%s", b); }
+    static _Atomic unsigned char said[VKA_NDGATES + 1];
+    if (!atomic_exchange(&said[gt - vka_dgates], 1)) { char b[192]; vka_dgate_line(b, sizeof b, gt, DM_GAME_BASELINE); LOG("%s", b); }
     return gt->old_default;
 }
 double vka_env_slow(vka_envc *c, const char *key, double def) {
@@ -61,6 +61,17 @@ double vka_env_slow(vka_envc *c, const char *key, double def) {
     char b[256]; double v = str_get(key, b, sizeof b) ? strtod(b, NULL) : gate_default(key, def);
     // Refresh the cache only to a newer generation, one thread at a time (gen UINT32_MAX while v is written: readers take this slow path meanwhile); a thread whose g is
     // older than the cache's, or that loses the race, returns its value uncached
+    uint32_t cur = atomic_load_explicit(&c->gen, memory_order_relaxed);
+    if (cur != UINT32_MAX && (int32_t)(g - cur) > 0 && atomic_compare_exchange_strong_explicit(&c->gen, &cur, UINT32_MAX, memory_order_acquire, memory_order_relaxed)) {
+        atomic_store_explicit(&c->v, v, memory_order_relaxed); atomic_store_explicit(&c->gen, g, memory_order_release);
+    }
+    return v;
+}
+
+double vka_env_opt_slow(vka_envc *c, const char *key, const char *opt, double def) {   // as vka_env_slow, for one option of the value
+    uint32_t g = atomic_load(&vka_env_gen);
+    char b[1024]; double v = def;
+    if (str_get(key, b, sizeof b)) { const char *o = vka_opt_find(b, opt); if (o && *o && *o != ',') v = strtod(o, NULL); }
     uint32_t cur = atomic_load_explicit(&c->gen, memory_order_relaxed);
     if (cur != UINT32_MAX && (int32_t)(g - cur) > 0 && atomic_compare_exchange_strong_explicit(&c->gen, &cur, UINT32_MAX, memory_order_acquire, memory_order_relaxed)) {
         atomic_store_explicit(&c->v, v, memory_order_relaxed); atomic_store_explicit(&c->gen, g, memory_order_release);
