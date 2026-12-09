@@ -40,6 +40,10 @@ typedef struct {
     float hat_x, hat_y, lt, rt;    // D-pad hat (-1, 0, 1) and the triggers (0..1)
     int lt_on, rt_on;              // the triggers as ZL / ZR, with hysteresis
 } nxin_pad;
+// The Button mapping changed while the pad is in use (nxhost_input_pad_map): the pad takes m (NULL: the default mapping) and lets go of every button held from key
+// events, so a key held across the change is not released as another button (its press and release would map apart) and leaves its old button pressed. Sticks, hat and
+// triggers are state, mapped at nxin_pad_out, and follow the new map by themselves
+void nxin_pad_remap(nxin_pad *p, const nxin_map *m);
 int nxin_pad_key(nxin_pad *p, int keycode, int down, int labelled);   // 1 when the key is a pad button or a mapped source (the launcher then consumes the event)
 uint64_t nxin_pad_button(const nxin_pad *p, int keycode, int labelled);   // the Switch button a key presses on this pad (its map first), 0 for none
 int nxin_pad_axis(nxin_pad *p, int axis, float v);                     // 1 when the axis is used

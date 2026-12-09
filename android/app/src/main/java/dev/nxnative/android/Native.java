@@ -50,6 +50,9 @@ final class Native {
 
     static native void deviceRemoved(int device);
 
+    /** The Button mapping changed while the game runs (nxhost_input_pad_map): DM_PAD_MAP's form, "" for the default mapping; every player, held buttons let go. The entries taken, -1 without the hook */
+    static native int padMap(String spec);
+
     /** A gamepad / D-pad key; true when it is a pad button (the event is consumed). */
     static native boolean key(int device, int keyCode, boolean down);
 

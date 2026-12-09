@@ -40,6 +40,7 @@ void nxhost_prewarm_skip(void);
 #pragma weak nxhost_input_device_added
 #pragma weak nxhost_input_device_removed
 #pragma weak nxhost_input_key
+#pragma weak nxhost_input_pad_map
 #pragma weak nxhost_input_axes
 #pragma weak nxhost_input_motion
 #pragma weak nxhost_input_touch
@@ -566,6 +567,10 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_selftest(JNIEnv *env, jc
     return r;
 }
 
+JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_padMap(JNIEnv *env, jclass cls, jstring spec) {   // the Button mapping changed while the game runs
+    (void)cls; if (!nxhost_input_pad_map) return -1;
+    char *s = spec ? jstr(env, spec) : NULL; int n = nxhost_input_pad_map(s); free(s); return n;
+}
 JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_devicePlayer(JNIEnv *env, jclass cls, jint device) {
     (void)env; (void)cls; return nxhost_input_device_player ? nxhost_input_device_player(device) : -1;
 }

@@ -24,6 +24,12 @@ class Wiring(unittest.TestCase):
         self.assertIn('Java_dev_nxnative_android_Native_deviceFirst', (REPO / 'android/app/src/main/cpp/nxlaunch.c').read_text())
         self.assertIn('"deviceFirst", "(ILjava/lang/String;)I"', (REPO / 'dm/host/android/jni_android.c').read_text())
 
+    def test_pad_map_live(self):   # the in-game panel's Button mapping applies at once (nxhost_input_pad_map)
+        self.assertIn('Java_dev_nxnative_android_Native_padMap', (REPO / 'android/app/src/main/cpp/nxlaunch.c').read_text())
+        self.assertIn('"padMap", "(Ljava/lang/String;)I"', (REPO / 'dm/host/android/jni_android.c').read_text())
+        self.assertIn('static native int padMap(String spec);', (REPO / 'android/app/src/main/java/dev/nxnative/android/Native.java').read_text())
+        self.assertIn('live.padMapChanged()', (REPO / 'android/app/src/main/java/dev/nxnative/android/PadMapUi.java').read_text())
+
 
 @unittest.skipUnless(shutil.which('javac') and shutil.which('java'), 'no JDK')
 class PadOrderJvm(unittest.TestCase):

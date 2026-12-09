@@ -13,7 +13,8 @@ import java.util.function.Consumer;
 
 /**
  * The Button mapping editor (PadMap): a row per Switch button with the controller button that presses it; a tap waits for a press on the controller ("press a
- * button") and puts that button there, swapping with the one it replaces. Save stores the map (DM_PAD_MAP for the next start), Reset to default drops it.
+ * button") and puts that button there, swapping with the one it replaces. Save stores the map (DM_PAD_MAP for the next start; over a running game, also the host's at once:
+ * Native.padMap), Reset to default drops it.
  * Settings has the default for every game; a game's own (Game settings) wins. The on-screen controls are not changed.
  */
 final class PadMapUi {
@@ -25,11 +26,13 @@ final class PadMapUi {
                 spec -> { Prefs.padMapDefault(a, spec); done.run(); }, "Reset to default", () -> { Prefs.padMapReset(a); done.run(); });   // PEANUTS: padMapReset (was padMapDefault(a, ""))
     }
 
-    /** Game settings › Button mapping: this game's own; Reset follows Settings again */
+    /** Game settings › Button mapping: this game's own; Reset follows Settings again. Over the running game (the in-game panel) it applies at once (GameActivity.padMapChanged) */
     static void forGame(Activity a, Game g, Runnable done) {
         String id = g.titleId;
-        edit(a, "Button mapping · " + g.name, "For " + g.name + " only, from its next start. Reset: back to Settings' mapping.", Prefs.padMap(a, id),
-                0 /* PEANUTS: Xbox button label swap removed */, spec -> { Prefs.padMap(a, id, spec); done.run(); }, "Reset to default", () -> { Prefs.padMap(a, id, null); done.run(); });
+        GameActivity live = a instanceof GameActivity ? (GameActivity) a : null;
+        Runnable applied = () -> { if (live != null) live.padMapChanged(); done.run(); };
+        edit(a, "Button mapping \u00b7 " + g.name, "For " + g.name + " only, " + (live != null ? "from now" : "from its next start") + ". Reset: back to Settings' mapping.", Prefs.padMap(a, id),
+                0 /* PEANUTS: Xbox button label swap removed */, spec -> { Prefs.padMap(a, id, spec); applied.run(); }, "Reset to default", () -> { Prefs.padMap(a, id, null); applied.run(); });
     }
 
     /** The value a settings row shows */

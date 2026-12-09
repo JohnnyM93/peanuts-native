@@ -17,6 +17,9 @@ NXHOST_API int nxhost_input_device_player(int device);   // -1 when the device h
 NXHOST_API int nxhost_input_device_first(int device, const char *name);
 // KeyEvent from dispatchKeyEvent: keycode and down (ACTION_DOWN; repeats may be passed). True when it is a pad button: the launcher returns true and does not pass it on
 NXHOST_API bool nxhost_input_key(int device, int keycode, bool down);
+// The launcher's Button mapping changed while the game runs: spec as DM_PAD_MAP ("" or NULL: the default mapping) for every player from now on; held buttons are let go.
+// The entries taken
+NXHOST_API int nxhost_input_pad_map(const char *spec);
 // MotionEvent from dispatchGenericMotionEvent (SOURCE_JOYSTICK / SOURCE_GAMEPAD): one axis (MotionEvent.AXIS_*), or every axis of one event at once (published once)
 NXHOST_API bool nxhost_input_axis(int device, int axis, float value);
 NXHOST_API bool nxhost_input_axes(int device, const int *axes, const float *values, int n);

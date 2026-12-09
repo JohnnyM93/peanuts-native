@@ -105,7 +105,7 @@ public final class InGamePanel {
         if (qk != 0) quickRow.value(dev.peanuts.ui.QuickButton.name(qk), false);   // the player's own button for it
         backupRow = new GameMenu.Item("save-up", "Back up the save", false, () -> backup(a));
         rows.add(backupRow);
-        rows.add(new GameMenu.Item("buttons", "Button mapping", true, () -> PadMapUi.forGame(a, game(a), () -> {})));   // applies at the next start, as its page says
+        rows.add(new GameMenu.Item("buttons", "Button mapping", true, () -> PadMapUi.forGame(a, game(a), () -> {})));   // applies at once over the game (GameActivity.padMapChanged)
         rows.add(new GameMenu.Item("log", "Share log", false, () -> menu.close(() -> shareLog(a, id, name))));
         GameMenu.Item stop = new GameMenu.Item("stop", "Stop the game", false, () -> {
             Native.note("stopped by the user");
@@ -505,6 +505,13 @@ public final class InGamePanel {
     static int[] keys(Activity a) {
         String id = String.valueOf(a.getIntent().getStringExtra("title_id"));
         return PadPanel.confirmBack(Prefs.padMap(a, id), 0);   // PEANUTS: 0, the Xbox button label swap is removed (owner 2026-11-26), as GameActivity's padButtons
+    }
+
+    /** The Button mapping changed over the game (GameActivity.padMapChanged): the menus already made take the game's new A and B as their confirm and back keys */
+    static void padButtonsChanged(Activity a) {
+        int[] k = keys(a);
+        if (rightPanel != null) rightPanel.padButtons(k);
+        if (bottomPanel != null) bottomPanel.padButtons(k);
     }
 
     // ---- The game menu's rows ----

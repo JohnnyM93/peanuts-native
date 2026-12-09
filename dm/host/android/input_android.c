@@ -95,6 +95,20 @@ static const nxin_map *pad_map(void) {   // under g_mu
     }
     return g_map_on ? &g_map : NULL;
 }
+// The launcher's Button mapping changed while the game runs (the in-game panel's Button mapping; android/README.md): the new spec, in DM_PAD_MAP's form, replaces the
+// start's for every player at once ("" or NULL: the default mapping), and each player's held buttons are let go (nxin_pad_remap). Returns the entries taken
+int nxhost_input_pad_map(const char *spec) {
+    pthread_mutex_lock(&g_mu);
+    nxin_map m; char bad[64] = "";
+    int n = spec && *spec ? nxin_map_parse(&m, spec, bad, sizeof bad) : 0;
+    if (n > 0) g_map = m;
+    g_map_on = n > 0;
+    for (int p = 0; p < DM_PLAYERS; p++) if (pad_slot_mask(&g_slots) >> p & 1) { nxin_pad_remap(&g_pad[p], pad_map()); publish_pad(p); }
+    LOG("input: Button mapping changed while the game runs: %s", n > 0 ? spec : "the default mapping");
+    if (*bad) LOG("[RED] input: Button mapping: \"%s\" is not <Android button>=<Switch button> (names in docs/env_switches.tsv): left out", bad);
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
 // Controllers on players the game does not read move to free players it reads (pad_slot_fill), with their state, in the order they press a button, as a Switch's controller
 // applet takes them: one moves on its own press (nxhost_input_key), and from hle_hid.c, when the supported npads change or the controller applet opens, the ones that pressed
 // last move first. A disconnect moves no one: the freed player stays kept for its controller until another one presses. The launcher sees the new player through

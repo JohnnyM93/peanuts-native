@@ -154,7 +154,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         root.addView(panel, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         controls.openSettings = panel::open;
         combo = new PadPanel.Combo(Prefs.panelPad(this));   // Settings › Controller: in-game panel
-        panel.padButtons(PadPanel.confirmBack(Prefs.padMap(this, id), 0));   // the game's own A and B, as the host maps them from this start (PEANUTS: 0, Xbox button label swap removed)
+        panel.padButtons(PadPanel.confirmBack(Prefs.padMap(this, id), 0));   // the game's own A and B, as the host maps them (PEANUTS: 0, Xbox button label swap removed); padMapChanged follows a change
         panel.onOpen = this::releaseGameInput;
         // The layout editor needs the whole screen: the panel closes, and Paused (over the controls: its first tap would continue the game) hides while it is open;
         // the game stays paused
@@ -1273,6 +1273,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         order.choose(key);
         PadOrder.Pad one = order.first();
         Native.note("input: player 1 " + (key.isEmpty() ? "automatic" : "chosen") + " (the in-game panel): " + (one != null ? one.name : "no gamepad"));
+    }
+
+    /** The Button mapping was saved over the game (PadMapUi.forGame): the host takes it at once, and the panels' confirm and back keys follow the game's new A and B */
+    void padMapChanged() {
+        String spec = Prefs.padMap(this, titleId());
+        Native.padMap(spec);
+        panel.padButtons(PadPanel.confirmBack(spec, 0));
+        InGamePanel.padButtonsChanged(this);
     }
 
     /** The in-game panel's Button mapping shortcut: this game as Game settings sees it */

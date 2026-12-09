@@ -790,19 +790,26 @@ final class SidePanel extends FrameLayout {
     }
 
     /**
-     * A shortcut to this game's Button mapping (DM_PAD_MAP), which the host reads only at its start: one compact row under the "Next start" heading, "Button mapping"
-     * then the mapping's summary in grey and a chevron. A borderless Button, so that look() gives it the panel's row height and text size and the D-pad can focus it.
+     * A shortcut to this game's Button mapping (DM_PAD_MAP), which applies at once (GameActivity.padMapChanged): one compact row under its own heading, "Button
+     * mapping" then the mapping's summary in grey and a chevron (a borderless Button, so that look() gives it the panel's row height and text size and the D-pad can
+     * focus it). Then the "Next start" heading, only when the game has options that need a restart.
      * Game language is set in the launcher only (Game settings › Game language).
      */
     private void nextStartRows() {
         if (!(act instanceof GameActivity)) return;
         GameActivity ga = (GameActivity) act;
-        head("Next start");
+        head("Controller buttons");
+        String sum = PadMapUi.label(act, game());
+        Button map = row(ID_MAP, "Button mapping", sum);
+        map.setContentDescription("Button mapping: " + sum + ", applies at once");
+        map.setOnClickListener(v -> PadMapUi.forGame(act, ga.game(), () -> restyle(ID_MAP)));
         Profile prof = Profile.of(game());
         if (prof != null && !prof.options.isEmpty()) {
+            boolean headed = false;
             for (Profile.Option opt : prof.options) {
                 if (opt.live) continue;
                 if (!opt.group.isEmpty()) continue;   // PEANUTS: option groups show in Performance (optionGroupRows)
+                if (!headed) { head("Next start"); headed = true; }
                 android.widget.CheckBox cb = new android.widget.CheckBox(act);
                 cb.setText(opt.label);
                 Profile.Option source = Profile.findImpliedBy(prof.options, opt, env -> Prefs.gameOption(act, game(), env));
@@ -819,10 +826,6 @@ final class SidePanel extends FrameLayout {
                 box.addView(cb);
             }
         }
-        String sum = PadMapUi.label(act, game());
-        Button map = row(ID_MAP, "Button mapping", sum);
-        map.setContentDescription("Button mapping: " + sum + ", applies at the next start");
-        map.setOnClickListener(v -> PadMapUi.forGame(act, ga.game(), () -> restyle(ID_MAP)));
     }
 
     /**

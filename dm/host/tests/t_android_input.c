@@ -178,6 +178,14 @@ static void t_map(void) {
     nxin_map_parse(&m, "DPAD_LEFT=Y,BUTTON_R2=MINUS", bad, sizeof bad);
     nxin_pad q = {.map = &m}; nxin_pad_axis(&q, AA_HAT_X, -1); nxin_pad_axis(&q, AA_RTRIGGER, 1); nxin_pad_out(&q, 0.1f, &b, &lx, &ly, &rx, &ry);
     CHECK(b == (DM_BTN_Y | DM_BTN_MINUS) && !*bad, "the hat and the analog trigger by the map: %#llx", (unsigned long long)b);
+    // the map changes while a button is held (nxhost_input_pad_map): the held button is let go, so its release under the new map leaves nothing pressed
+    nxin_map_parse(&m, "BUTTON_A=A", bad, sizeof bad); nxin_pad r = {.map = &m};
+    nxin_pad_key(&r, AK_BUTTON_A, 1, 0); CHECK(r.keys == DM_BTN_A, "held under the first map: A");
+    nxin_map m2; nxin_map_parse(&m2, "BUTTON_A=X", bad, sizeof bad); nxin_pad_remap(&r, &m2);
+    CHECK(r.keys == 0 && r.map == &m2, "remapped: nothing held");
+    nxin_pad_key(&r, AK_BUTTON_A, 0, 0); CHECK(r.keys == 0, "its release under the new map: still nothing (without the let-go, A stayed pressed)");
+    nxin_pad_key(&r, AK_BUTTON_A, 1, 0); CHECK(r.keys == DM_BTN_X, "the next press: the new map's X");
+    nxin_pad_remap(&r, NULL); nxin_pad_key(&r, AK_BUTTON_A, 1, 0); CHECK(r.keys == DM_BTN_B, "back to the default mapping: by position, B");
     CHECK(nxin_map_parse(&m, "", bad, sizeof bad) == 0 && m.set == 0 && nxin_map_parse(&m, NULL, NULL, 0) == 0, "empty");
     for (int i = 0; i < NXIN_SRC_N; i++) CHECK(nxin_src_of_key(src_keys[i]) == i, "source %s", nxin_src_names[i]);
     for (int i = 0; i < 16; i++) { char spec[32]; snprintf(spec, sizeof spec, "BUTTON_A=%s", nxin_switch_names[i]); nxin_map_parse(&m, spec, bad, sizeof bad); CHECK(m.to[0] == 1ull << i, "%s", spec); }

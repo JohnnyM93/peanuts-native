@@ -300,6 +300,7 @@ object NxHost {
     @JvmStatic external fun deviceRemoved(device: Int)
     @JvmStatic external fun devicePlayer(device: Int): Int
     @JvmStatic external fun deviceFirst(device: Int, name: String?): Int   // → 0: the device is player 1 now, -1 when full
+    @JvmStatic external fun padMap(spec: String?): Int   // the Button mapping changed while the game runs (DM_PAD_MAP's form, "" = default) → entries taken
     @JvmStatic external fun key(device: Int, keyCode: Int, down: Boolean): Boolean           // true: a pad button, consume the event
     @JvmStatic external fun axes(device: Int, axes: IntArray, values: FloatArray): Boolean
     @JvmStatic external fun deadzone(dz: Float)
