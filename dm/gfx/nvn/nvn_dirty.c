@@ -194,15 +194,15 @@ static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len;
     if (!len) return;
-    // The ranges that overlap the 2 MiB a recent call fell in, kept per thread until a range is added there (g_wgen): nvnCommandBufferAddCommandMemory asks for pieces of
+    // The ranges that overlap the 8 MiB a recent call fell in, kept per thread until a range is added there (g_wgen): nvnCommandBufferAddCommandMemory asks for pieces of
     // the same command memory all the time (some 130 a frame), and each looked at every range (Tears of the Kingdom: 2,800). A range being added while this looks has no
     // protected page yet; one that went is told by its live flag, and one in its slot since by its bounds
-    enum { KEEP = 64, KMAX = 8 };
+    enum { KEEP = 64, KMAX = 8, WIN = 8 };   // WIN: MiB. A call asks for all that is left of the game's block (Tears of the Kingdom: up to 4 MiB)
     static _Thread_local struct { uintptr_t w; uint64_t gen; int n, ix[KMAX]; } kept[KEEP];
-    uintptr_t w = a >> 20; int can = !atomic_load_explicit(&g_wadd, memory_order_acquire) && e <= (w + 2) << 20; typeof(kept[0]) *k = &kept[w & (KEEP - 1)];
-    uint64_t rgen = atomic_load_explicit(&g_wgen[w & 1023], memory_order_acquire) + atomic_load_explicit(&g_wgen[(w + 1) & 1023], memory_order_acquire);
+    uintptr_t w = a >> 20; int can = !atomic_load_explicit(&g_wadd, memory_order_acquire) && e <= (w + WIN) << 20; typeof(kept[0]) *k = &kept[w & (KEEP - 1)];
+    uint64_t rgen = 0; for (int b = 0; b < WIN; b++) rgen += atomic_load_explicit(&g_wgen[(w + b) & 1023], memory_order_acquire);
     int n = atomic_load(&g_nr);   // after rgen: a range added since either counts here or makes this answer stale
-    int hit = can && w && k->w == w && k->gen == rgen, nf = 0, fx[KMAX]; uintptr_t wl = can ? w << 20 : a, we = can ? (w + 2) << 20 : e; if (hit) n = k->n;
+    int hit = can && w && k->w == w && k->gen == rgen, nf = 0, fx[KMAX]; uintptr_t wl = can ? w << 20 : a, we = can ? (w + WIN) << 20 : e; if (hit) n = k->n;
     for (int j = 0; j < n; j++) {
         int i = hit ? k->ix[j] : j;
         range_t *r = rg(i);
