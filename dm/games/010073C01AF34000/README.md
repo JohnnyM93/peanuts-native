@@ -52,7 +52,7 @@ The base game alone (v0) has no build row: the update must be in the build.
 
 ## Shaders
 
-Both shader libraries are in IoStore. The update's `Glow/Content/Paks/Glow-Switch_0_P.utoc` patches the base's `Glow-Switch.utoc` ([IoStore patch containers](../../../docs/reference/shaders.md#iostore-patch-containers-keep-their-shader-groups-in-the-base-container)); their tables and groups are Oodle-compressed.
+Both shader libraries are in IoStore. The update's `Glow/Content/Paks/Glow-Switch_0_P.utoc` patches the base's `Glow-Switch.utoc` ([IoStore patch containers](../../../peanuts-docs/reference/shaders.md#iostore-patch-containers-keep-their-shader-groups-in-the-base-container)); their tables and groups are Oodle-compressed.
 
 - The split found 20,880 shaders (compute 368, pixel 18,684, vertex 1,828) and 1,828 vertex / pixel pairs. `pso_pairs.tsv` is a header only.
 - `shader_files.tsv` is a header only: every shader comes from the IoStore shader archives (`/ue_shaders/ShaderArchive-IoStore-*`), which the targeted split finds from `shader_map.tsv` itself, as for the other Unreal profiles with one.
