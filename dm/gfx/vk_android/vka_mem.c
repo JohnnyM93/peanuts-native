@@ -191,7 +191,7 @@ static _Atomic uint64_t g_pgen = 1;
 static _Atomic(_Atomic uint64_t *) g_pblk; static uintptr_t g_pg_lo, g_pg_hi;   // the guest block's generation per 256 KiB block (allocated at the first read)
 // Snapshot reads begun and ended (+1 each: odd while one runs)
 static _Atomic uint64_t g_snap_reads;
-// The protection shadow (DM_VK_PROT_SHADOW, default 1; vka_protshadow.h). One byte a 4 KiB page of the guest block: 0 not known, 1 unmapped, 2 + prot. This library's mmap, munmap
+// The protection shadow (DM_VK_PROT_SHADOW, default gate at epoch 4; vka_protshadow.h). One byte a 4 KiB page of the guest block: 0 not known, 1 unmapped, 2 + prot. This library's mmap, munmap
 // and mprotect (below) set the pages they change after their mark; prot_mark first sets its range back to not known (a swap's unmarked calls end with a mark when the range
 // may differ, swap_nomark_end, and so does mremap). A protections read answers from the shadow when every page of its range is known, and fills it from the snapshot or
 // the text otherwise, keeping only pages whose block did not change after the read began (a change that raced the read leaves them not known). The snapshot alone was
