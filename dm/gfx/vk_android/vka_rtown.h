@@ -1,7 +1,7 @@
 // The replay's own copies of fixed-size records (vka_exec.c rt_own: the texture objects a SET_RT names), free of Vulkan so the unit test
 // (dm/host/tests/t_android_rtown.c) can check it. A record is copied the first time its bytes are seen and the same bytes give the same copy after, whatever memory
-// they were read from: the copy stays when the game reuses that memory. A full table starts again when reset is asked (the copies of the table before stay valid until
-// the next start, since a pass and the queue state still point into them), else answers with the record itself
+// they were read from: the copy stays when the game reuses that memory. A full table starts again when reset is asked, else answers with the record itself.
+// The replay moves its holders into the new table at each start. The old copies are needed for that move and are kept until the following start as a safety margin.
 #ifndef VKA_RTOWN_H
 #define VKA_RTOWN_H
 #include <stdint.h>
@@ -41,4 +41,6 @@ static inline const void *vkro_get(vkro *t, const void *rec, int reset, int *ev)
     for (uint32_t k = (uint32_t)h & mask;; k = (k + 1) & mask) if (!t->idx[k]) { t->idx[k] = n + 1; break; }
     return x;
 }
+// Look up or copy rec in the current table without starting it again.
+static inline const void *vkro_keep(vkro *t, const void *rec) { int ev; return vkro_get(t, rec, 0, &ev); }
 #endif

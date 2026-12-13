@@ -41,6 +41,35 @@ int main(void) {
     CHECK(c->serial == 7 && p[100]->serial == 1100, "copies of the table before stay valid until the next start");
     CHECK(vkro_get(&t, &cmd2, 1, &ev) != c && !ev, "an object from before gets a copy in the new table");
     vkro_free(&t);
+    // A saved queue state keeps its target through two starts without setting it again.
+    vkro_init(&t, sizeof(obj), 1024);
+    obj saved = mk(7);
+    const obj *holder = vkro_get(&t, &saved, 1, &ev);
+    for (uint32_t i = 0; i < t.cap; i++) { obj o = mk(1000 + i); vkro_get(&t, &o, 1, &ev); }
+    CHECK(ev == VKRO_STARTED && t.fills == 1, "first start with a saved target");
+    holder = vkro_keep(&t, holder);
+    for (uint32_t i = 0; i < t.cap - 1; i++) { obj o = mk(3000 + i); vkro_get(&t, &o, 1, &ev); }
+    CHECK(ev == VKRO_STARTED && t.fills == 2, "second start frees the first table");
+    CHECK(!memcmp(holder, &saved, sizeof saved), "the saved target survives the second start");
+    holder = vkro_keep(&t, holder);
+    CHECK(!memcmp(holder, &saved, sizeof saved) && vkro_get(&t, &saved, 1, &ev) == holder && !ev, "the saved target has the current copy");
+    vkro_free(&t);
+
+    // The first color is found in a full table. The second color starts it again.
+    vkro_init(&t, sizeof(obj), 1024);
+    for (uint32_t i = 0; i < t.cap; i++) { obj o = mk(i + 1); vkro_get(&t, &o, 1, &ev); }
+    obj records[9]; const obj *targets[9];
+    unsigned fills = t.fills;
+    for (uint32_t i = 0; i < 9; i++) {
+        records[i] = mk(i ? 2000 + i : 1);
+        targets[i] = vkro_get(&t, &records[i], 1, &ev);
+        CHECK(ev == (i == 1 ? VKRO_STARTED : 0), "start during target conversion at entry %u (ev %d)", i, ev);
+    }
+    if (t.fills != fills) for (int i = 0; i < 9; i++) targets[i] = vkro_keep(&t, targets[i]);
+    for (int i = 0; i < 9; i++) CHECK(vkro_get(&t, &records[i], 1, &ev) == targets[i] && !ev, "target %d has the current copy", i);
+    CHECK(vkro_keep(&t, NULL) == NULL && t.fills == 1, "keeping NULL leaves the table alone");
+    vkro_free(&t);
+
     // Full without reset: the record itself, and the copies kept
     vkro_init(&t, sizeof(obj), 1024);
     for (uint32_t i = 0; i < 1024; i++) { obj o = mk(i + 1); vkro_get(&t, &o, 0, &ev); }
