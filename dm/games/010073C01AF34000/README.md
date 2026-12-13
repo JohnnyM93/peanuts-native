@@ -37,6 +37,8 @@ An earlier session on the same tablet and driver (a test build of 2026-11-29 or 
 
 - Docked, 60 fps: 11 minutes of play (38,351 frames on screen, 479 dropped), no `[RED]` line and no crash. Frame rate min / median / max 26.5 / 59.9 / 60.5 over 45 readings; 667 frames over the long-frame mark (the worst 1.3 s); the memory footprint up to 3.0 GB and the Unreal heap up to 0.75 GB. Both add-ons were reported as owned and mounted (`aoc: reporting 2 add-on contents`).
 
+`baseline 3` (2026-12-13), Lenovo TB520FU (Snapdragon 8 Gen 3, 16 GB, Android 17), Turnip (Mr Purple T30), cap 45: a build of `dev` (c149a92a) with pull requests 1607 and 1606, this profile and two other pending ones (1601 and 2802, neither switched on), the pack built earlier on the tablet. From the title to the hub and 5 minutes there, once with the newest defaults (no `[gate]` line) and once with the four gated switches set to their old defaults: both 44.8 fps, 1 % low 39.8 and 39.3, peak PSS 3.45 and 3.43 GiB, no crash and no `[RED]` line in either.
+
 ## Tested on
 
 - AYANEO Pocket FIT (Snapdragon 8 Gen 3, 16 GB, Android 14): Turnip 27.0.0-R2 plays; Qualcomm 886.6 plays with drawing faults; the Qualcomm system driver crashes at start (see [Open](#open)). The pack was prepared on the device.
