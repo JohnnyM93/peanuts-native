@@ -431,6 +431,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Found on:** LEGO Horizon Adventures 1.4.0 on a Lenovo TB520FU.
 - **Check:** `t_fpslock`: `dm_fps_lock_unreal` is 1 for a main with Unreal's frame limit or present interval variables and 0 for the other engines' rows and a main with none (a version that always answers 0 fails case 8). On the tablet, LEGO Horizon Adventures 1.4.0 in play at caps of 45 and 40 for 2.5 minutes each: the pace lines read the game at 1.004 and 0.996 of real time (medians of 30) and the tempo 1.000 (0.990 to 1.000), against 0.75 and a tempo held at 0.990 before.
 
+### Sound held 1 % slow in a game whose frame step the FPS plan writes (Android)
+
+- **Symptom:** Super Mario Bros. Wonder at a frame-rate target of 60 on a device that presents fewer frames (55 to 59 fps, or half of a 117.89 Hz panel): the log's `peanuts: the sound follows the game's pace` lines read the game's pace as the frame rate over 60 (0.92 at 55) and the tempo stays at 0.990, with the sound counted up to 0.4 s ahead, although the game runs at full speed.
+- **Cause:** the pace counted 1/60 s of game time a presented frame. The reviewed plan's `time_step_pair_f32` row gives the game the measured time instead, in whole frames ([A measured time step a little under one frame](frame-rate.md#a-measured-time-step-a-little-under-one-frame-android)), so a late frame now and then advances the game by two.
+- **Fix:** while the plan writes that row, `peanuts_tick` adds the steps the plan gave the game since the frame before (`dm_fps_plan_step_take`, `hle_fpslock.c`), so the pace is the game's own. With Game owned, and in every game without the row, frames are counted as before.
+- **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) 1.2.1 on a Lenovo TB520FU.
+- **Check:** `test_fpslocker_rows`: the time the sound counts for a frame (`fpw_pair_seconds`) is the one the row writes, at 60 and 30 fps targets. On the tablet, Wonder's title screen at a target of 60 with each frame held to at least 18 ms (55 fps): the pace lines read the game at 0.996 of real time (median of 35), the tempo 0.999 (median) and the sound at most 16 ms ahead, against 0.915, 0.990 and up to 372 ms before.
+
 ### Sound ahead of the picture in a game that steps by measured time
 
 - **Symptom:** a game that steps its world by the time that passed sounds up to 0.4 s ahead of the picture whenever the device presents fewer frames than the game's rate, with underruns each time the lead starts over; the log's `the sound follows the game's pace` lines show a pace well under 1 and a tempo at 0.99.
